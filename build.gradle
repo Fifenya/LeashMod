@@ -1,0 +1,29 @@
+plugins {
+    id 'java'
+}
+
+group = 'fifenya'
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(17)
+    }
+}
+
+repositories {
+    mavenCentral()
+    maven { url = 'https://jitpack.io' }
+}
+
+def mindustryVersion = project.findProperty('mindustryVersion') ?: 'v160.8'
+
+dependencies {
+    compileOnly "com.github.Anuken.Mindustry:core:${mindustryVersion}"
+
+    // Если вдруг сборка не видит arc.*, раскомментируй эту строку:
+    // compileOnly "com.github.Anuken.Arc:arc-core:${mindustryVersion}"
+}
+
+jar {
+    archiveFileName = 'LeashMod.jar'
+}

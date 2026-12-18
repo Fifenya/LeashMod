@@ -1,0 +1,11 @@
+{
+  "name": "leash-mod",
+  "displayName": "Поводок",
+  "description": "Серверный поводок: /leash и /unleash. Цель следует за владельцем и не может самостоятельно двигаться.",
+  "author": "Fifenya",
+  "version": "0.0.0",
+  "minGameVersion": "160",
+  "main": "fifenya.leash.LeashMod",
+  "java": true,
+  "repo": "Fifenya/MindustryLeashMod"
+}
