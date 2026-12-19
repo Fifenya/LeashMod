@@ -1,14 +1,19 @@
 package fifenya.leash;
 
+import arc.Core;
 import arc.Events;
 import arc.graphics.Color;
 import arc.graphics.g2d.Draw;
 import arc.graphics.g2d.Lines;
 import arc.math.Mathf;
+import arc.math.geom.Vec2;
 import arc.util.CommandHandler;
 import arc.util.Log;
 import mindustry.Vars;
+import mindustry.game.EventType.TapEvent;
 import mindustry.game.EventType.Trigger;
+import mindustry.game.EventType.WorldLoadEvent;
+import mindustry.gen.Call;
 import mindustry.gen.Groups;
 import mindustry.gen.Player;
 import mindustry.gen.Unit;
@@ -18,6 +23,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class LeashManager {
     public static final float MAX_LENGTH = 80f;
     public static final float MIN_LENGTH = 12f;
+    public static final float TAP_RADIUS = 24f;
 
     private static final ConcurrentHashMap<String, LeashData> leashes = new ConcurrentHashMap<>();
 
@@ -28,18 +34,23 @@ public final class LeashManager {
 
     public static void init() {
         if (initialized) return;
-
         initialized = true;
 
         Events.run(Trigger.update, LeashManager::update);
         Events.run(Trigger.draw, LeashManager::draw);
+
+        // Клиентский обработчик кликов
+        Events.on(TapEvent.class, LeashManager::onTap);
+
+        // Серверные обработчики пакетов
+        Events.on(WorldLoadEvent.class, e -> registerPacketHandlers());
     }
 
     public static void registerClientCommands(CommandHandler handler) {
-        handler.<Player>register("leash", "<target|nearest> [radius]", "Прицепить поводок к игроку или юниту", (args, player) -> {
+        handler.<Player>register("leash", "<target|nearest> [radius]", "Прицепить поводок", (args, player) -> {
             if (player == null) return;
 
-            Unit owner = ownerUnitOf(player);
+            Unit owner = player.unit();
             if (owner == null) {
                 player.sendMessage("[scarlet]Вы должны управлять юнитом.");
                 return;
@@ -50,7 +61,6 @@ public final class LeashManager {
 
             if (query.equalsIgnoreCase("nearest") || query.equalsIgnoreCase("near")) {
                 float radius = 240f;
-
                 if (args.length > 1) {
                     try {
                         radius = Float.parseFloat(args[1]);
@@ -64,9 +74,7 @@ public final class LeashManager {
 
                 Groups.unit.each(u -> {
                     if (u == owner || u.dead()) return;
-
                     float d = Mathf.dst(u.x, u.y, owner.x, owner.y);
-
                     if (d <= r && d < bestDist[0]) {
                         bestDist[0] = d;
                         best[0] = u;
@@ -97,28 +105,120 @@ public final class LeashManager {
             }
 
             Unit target = findTarget(args[0]);
-
             if (target == null) {
                 player.sendMessage("[scarlet]Цель не найдена.");
                 return;
             }
 
             String key = keyFor(target);
-
             if (leashes.remove(key) != null) {
                 player.sendMessage("[green]Поводок отцеплен от " + describe(target));
             } else {
                 player.sendMessage("[scarlet]Эта цель не была на поводке.");
             }
         });
+    }
 
-        Log.info("[Leash] Команды /leash и /unleash зарегистрированы.");
+    private static void registerPacketHandlers() {
+        if (Vars.netServer == null) return;
+
+        Vars.netServer.addPacketHandler("leash-attach", (player, data) -> {
+            try {
+                int unitId = Integer.parseInt(data);
+                Unit target = Groups.unit.find(u -> u.id() == unitId);
+                Unit owner = player.unit();
+
+                if (target != null && owner != null && target != owner && !target.dead() && !owner.dead()) {
+                    attach(target, owner);
+                    Log.info("[Leash] @ прицепил поводок к @", player.name(), describe(target));
+                }
+            } catch (Exception e) {
+                Log.err("[Leash] Ошибка обработки leash-attach: " + e.getMessage());
+            }
+        });
+
+        Vars.netServer.addPacketHandler("leash-detach", (player, data) -> {
+            try {
+                int unitId = Integer.parseInt(data);
+                Unit target = Groups.unit.find(u -> u.id() == unitId);
+
+                if (target != null) {
+                    String key = keyFor(target);
+                    if (leashes.remove(key) != null) {
+                        Log.info("[Leash] @ отцепил поводок от @", player.name(), describe(target));
+                    }
+                }
+            } catch (Exception e) {
+                Log.err("[Leash] Ошибка обработки leash-detach: " + e.getMessage());
+            }
+        });
+
+        Log.info("[Leash] Серверные обработчики пакетов зарегистрированы.");
+    }
+
+    private static void onTap(TapEvent event) {
+        if (Vars.headless) return;
+
+        Unit foundUnit = null;
+        Player foundPlayer = null;
+        float bestDist = TAP_RADIUS;
+
+        for (Unit u : Groups.unit) {
+            if (u.dead() || !u.isAdded()) continue;
+            float d = Mathf.dst(u.x, u.y, event.x, event.y);
+            if (d < bestDist) {
+                bestDist = d;
+                foundUnit = u;
+            }
+        }
+
+        for (Player p : Groups.player) {
+            Unit u = p.unit();
+            if (u == null || u.dead() || !u.isAdded()) continue;
+            float d = Mathf.dst(u.x, u.y, event.x, event.y);
+            if (d < bestDist) {
+                bestDist = d;
+                foundPlayer = p;
+                foundUnit = u;
+            }
+        }
+
+        if (foundUnit != null) {
+            Vec2 screen = Core.camera.project(event.x, event.y);
+            LeashUI.showMenu(foundUnit, foundPlayer, screen.x, screen.y);
+        } else {
+            LeashUI.hideMenu();
+        }
+    }
+
+    public static void requestAttach(Unit target) {
+        if (Vars.net != null && Vars.net.client()) {
+            Call.serverPacketReliable("leash-attach", String.valueOf(target.id()));
+        } else {
+            Unit owner = Vars.player != null ? Vars.player.unit() : null;
+            if (owner != null && owner != target) {
+                attach(target, owner);
+            }
+        }
+    }
+
+    public static void requestDetach(Unit target) {
+        if (Vars.net != null && Vars.net.client()) {
+            Call.serverPacketReliable("leash-detach", String.valueOf(target.id()));
+        } else {
+            String key = keyFor(target);
+            leashes.remove(key);
+        }
+    }
+
+    public static boolean isLeashed(Unit unit) {
+        if (unit == null) return false;
+        String key = keyFor(unit);
+        return leashes.containsKey(key);
     }
 
     private static void update() {
         if (Vars.state == null || !Vars.state.isGame()) return;
-
-        // Клиент не авторитетен: логику поводка выполняет сервер или одиночная игра.
         if (Vars.net != null && Vars.net.client()) return;
 
         leashes.values().removeIf(data -> {
@@ -129,7 +229,6 @@ public final class LeashManager {
                 return true;
             }
 
-            // Жёсткая привязка: цель стоит рядом с владельцем и не может двигаться сама.
             target.x = owner.x + data.offsetX;
             target.y = owner.y + data.offsetY;
             target.vel.setZero();
@@ -191,51 +290,26 @@ public final class LeashManager {
         leashes.put(data.key, data);
     }
 
-    private static Unit ownerUnitOf(Player player) {
-        if (player == null) return null;
-
-        Unit unit = player.unit();
-
-        if (unit != null && !unit.dead()) {
-            return unit;
-        }
-
-        return null;
-    }
-
     private static Unit findTarget(String query) {
         if (query == null || query.isEmpty()) return null;
 
-        // Сначала ищем игрока по нику.
         Player byName = Groups.player.find(p -> query.equalsIgnoreCase(p.name()));
-
         if (byName != null) {
             Unit u = byName.unit();
-
-            if (u != null && !u.dead()) {
-                return u;
-            }
+            if (u != null && !u.dead()) return u;
         }
 
-        // Затем пробуем численный ID: игрока или юнита.
         try {
             int id = Integer.parseInt(query);
 
             Player byPlayerId = Groups.player.find(p -> p.id() == id);
-
             if (byPlayerId != null) {
                 Unit u = byPlayerId.unit();
-
-                if (u != null && !u.dead()) {
-                    return u;
-                }
+                if (u != null && !u.dead()) return u;
             }
 
             Unit byUnitId = Groups.unit.find(u -> u.id() == id);
-
-            if (byUnitId != null && !byUnitId.dead()) {
-                return byUnitId;
-            }
+            if (byUnitId != null && !byUnitId.dead()) return byUnitId;
         } catch (NumberFormatException ignored) {
         }
 
@@ -245,22 +319,15 @@ public final class LeashManager {
     private static Unit resolveUnit(int playerId, int unitId) {
         if (playerId != -1) {
             Player p = Groups.player.find(pl -> pl.id() == playerId);
-
             if (p != null) {
                 Unit u = p.unit();
-
-                if (u != null && !u.dead()) {
-                    return u;
-                }
+                if (u != null && !u.dead()) return u;
             }
         }
 
         if (unitId != -1) {
             Unit u = Groups.unit.find(un -> un.id() == unitId);
-
-            if (u != null && !u.dead()) {
-                return u;
-            }
+            if (u != null && !u.dead()) return u;
         }
 
         return null;
@@ -268,39 +335,27 @@ public final class LeashManager {
 
     private static Player playerByUnit(Unit unit) {
         if (unit == null) return null;
-
         return Groups.player.find(p -> p.unit() == unit);
     }
 
     private static String keyFor(Unit unit) {
         Player p = playerByUnit(unit);
-
-        if (p != null) {
-            return "p:" + p.id();
-        }
-
+        if (p != null) return "p:" + p.id();
         return "u:" + unit.id();
     }
 
     private static String describe(Unit unit) {
         Player p = playerByUnit(unit);
-
-        if (p != null) {
-            return "игроку " + p.name();
-        }
-
+        if (p != null) return "игроку " + p.name();
         return "юниту #" + unit.id();
     }
 
     private static final class LeashData {
         String key;
-
         int targetPlayerId = -1;
         int ownerPlayerId = -1;
-
         int targetUnitId = -1;
         int ownerUnitId = -1;
-
         float offsetX;
         float offsetY;
     }
