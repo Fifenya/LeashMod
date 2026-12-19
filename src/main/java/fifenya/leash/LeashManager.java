@@ -10,6 +10,7 @@ import arc.math.Mathf;
 import arc.math.geom.Vec2;
 import arc.util.CommandHandler;
 import arc.util.Log;
+import arc.util.Time;
 import mindustry.Vars;
 import mindustry.game.EventType.ClientLoadEvent;
 import mindustry.game.EventType.TapEvent;
@@ -27,11 +28,20 @@ import java.util.concurrent.ConcurrentHashMap;
 
 public final class LeashManager {
     public static final float MAX_LENGTH = 120f;
+    public static final float LOCK_LENGTH = 28f;
     public static final float TAP_RADIUS = 24f;
-    private static final int SYNC_INTERVAL = 30;
+
+    private static final float SELF_PULL_FACTOR = 0.12f;
+    private static final float SELF_PULL_CAP = 5f;
+    private static final float LOCK_PULL_FACTOR = 0.35f;
+    private static final float LOCK_PULL_CAP = 10f;
+    private static final float CLAMP_FACTOR = 2.5f;
+    private static final int CLAMP_INTERVAL = 30;
+    private static final int SYNC_INTERVAL = 120;
 
     private static final ConcurrentHashMap<String, LeashData> leashes = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<Integer, Integer> clientLeashes = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, Integer> playerSkins = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, ClientLeash> clientLeashes = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, LeashRope> clientRopes = new ConcurrentHashMap<>();
 
     private static int syncTimer = 0;
@@ -53,14 +63,30 @@ public final class LeashManager {
         Events.run(Trigger.update, LeashManager::update);
         Events.run(Trigger.draw, LeashManager::draw);
         Events.on(TapEvent.class, LeashManager::onTap);
-        Events.on(WorldLoadEvent.class, e -> registerPacketHandlers());
+        Events.on(WorldLoadEvent.class, e -> {
+            registerPacketHandlers();
+            if (!Vars.headless && Vars.player != null && Vars.net.client()) {
+                Call.serverPacketReliable("leash-skin", String.valueOf(skinIndex(LeashConfig.getRopeSkin())));
+            }
+        });
         Events.on(ClientLoadEvent.class, e -> Core.app.post(LeashUI::addLeashButton));
     }
 
-    public static void handleSync(int[] targets, int[] owners) {
+    public static int skinIndex(String name) {
+        for (int i = 0; i < LeashRope.SKINS.length; i++) {
+            if (LeashRope.SKINS[i].equalsIgnoreCase(name)) return i;
+        }
+        return 0;
+    }
+
+    public static void handleSync(int[] targets, int[] owners, int[] skins, boolean[] locked) {
         clientLeashes.clear();
-        for (int i = 0; i < targets.length && i < owners.length; i++) {
-            clientLeashes.put(targets[i], owners[i]);
+        for (int i = 0; i < targets.length; i++) {
+            ClientLeash c = new ClientLeash();
+            c.ownerId = owners[i];
+            c.skin = skins[i];
+            c.locked = locked[i];
+            clientLeashes.put(targets[i], c);
         }
         clientRopes.keySet().removeIf(id -> !clientLeashes.containsKey(id));
     }
@@ -138,7 +164,7 @@ public final class LeashManager {
                     attach(target, owner);
                 }
             } catch (Exception e) {
-                Log.err("[Leash] Ошибка обработки leash-attach: " + e.getMessage());
+                Log.err("[Leash] leash-attach: " + e.getMessage());
             }
         });
 
@@ -146,22 +172,63 @@ public final class LeashManager {
             try {
                 int unitId = Integer.parseInt(data);
                 Unit target = Groups.unit.find(u -> u.id() == unitId);
-
-                if (target != null) {
-                    String key = keyFor(target);
-                    if (leashes.remove(key) != null) {
-                        broadcastSync();
-                    }
+                if (target != null && leashes.remove(keyFor(target)) != null) {
+                    broadcastSync();
                 }
             } catch (Exception e) {
-                Log.err("[Leash] Ошибка обработки leash-detach: " + e.getMessage());
+                Log.err("[Leash] leash-detach: " + e.getMessage());
+            }
+        });
+
+        Vars.netServer.addPacketHandler("leash-detach-all", (player, data) -> {
+            leashes.clear();
+            broadcastSync();
+        });
+
+        Vars.netServer.addPacketHandler("leash-skin", (player, data) -> {
+            try {
+                applySkin(player.id(), Integer.parseInt(data));
+            } catch (Exception e) {
+                Log.err("[Leash] leash-skin: " + e.getMessage());
+            }
+        });
+
+        Vars.netServer.addPacketHandler("leash-lock", (player, data) -> {
+            try {
+                String[] parts = data.split(":");
+                int unitId = Integer.parseInt(parts[0]);
+                boolean lock = Integer.parseInt(parts[1]) == 1;
+                Unit target = Groups.unit.find(u -> u.id() == unitId);
+                if (target != null) applyLock(target, lock, player);
+            } catch (Exception e) {
+                Log.err("[Leash] leash-lock: " + e.getMessage());
             }
         });
     }
 
+    private static void applySkin(int playerId, int idx) {
+        if (idx < 0 || idx >= LeashRope.SKINS.length) return;
+        playerSkins.put(playerId, idx);
+        for (LeashData d : leashes.values()) {
+            if (d.ownerPlayerId == playerId) {
+                d.skin = idx;
+                if (d.rope != null) d.rope.setSkin(LeashRope.SKINS[idx]);
+            }
+        }
+        broadcastSync();
+    }
+
+    private static void applyLock(Unit target, boolean lock, Player requester) {
+        LeashData d = leashes.get(keyFor(target));
+        if (d == null) return;
+        if (requester != null && d.ownerPlayerId != requester.id()) return;
+        d.locked = lock;
+        if (d.rope != null) d.rope.setLength(lock ? LOCK_LENGTH : MAX_LENGTH);
+        broadcastSync();
+    }
+
     private static void onTap(TapEvent event) {
         if (Vars.headless) return;
-        // Меню открывает только тот, кто действительно нажал
         if (event.player != Vars.player) return;
 
         Unit foundUnit = null;
@@ -204,9 +271,7 @@ public final class LeashManager {
             Call.serverPacketReliable("leash-attach", String.valueOf(target.id()));
         } else {
             Unit owner = Vars.player != null ? Vars.player.unit() : null;
-            if (owner != null && owner != target) {
-                attach(target, owner);
-            }
+            if (owner != null && owner != target) attach(target, owner);
         }
     }
 
@@ -214,38 +279,88 @@ public final class LeashManager {
         if (Vars.net != null && Vars.net.client()) {
             Call.serverPacketReliable("leash-detach", String.valueOf(target.id()));
         } else {
-            String key = keyFor(target);
-            if (leashes.remove(key) != null) {
-                broadcastSync();
-            }
+            if (leashes.remove(keyFor(target)) != null) broadcastSync();
         }
     }
 
     public static void detachAll() {
-        leashes.clear();
-        broadcastSync();
+        if (Vars.net != null && Vars.net.client()) {
+            Call.serverPacketReliable("leash-detach-all", "");
+            clientLeashes.clear();
+            clientRopes.clear();
+        } else {
+            leashes.clear();
+            broadcastSync();
+        }
+    }
+
+    public static void setMySkin(int idx) {
+        if (idx < 0 || idx >= LeashRope.SKINS.length) return;
+        LeashConfig.saveRopeSkin(LeashRope.SKINS[idx]);
+        if (Vars.net != null && Vars.net.client()) {
+            Call.serverPacketReliable("leash-skin", String.valueOf(idx));
+        } else {
+            applySkin(Vars.player != null ? Vars.player.id() : -1, idx);
+        }
+    }
+
+    public static void requestToggleLock(Unit target) {
+        boolean want = !isLocked(target);
+        if (Vars.net != null && Vars.net.client()) {
+            Call.serverPacketReliable("leash-lock", target.id() + ":" + (want ? 1 : 0));
+        } else {
+            applyLock(target, want, Vars.player);
+        }
     }
 
     public static boolean isLeashed(Unit unit) {
         if (unit == null) return false;
-        if (clientLeashes.containsKey(unit.id())) return true;
-        return leashes.containsKey(keyFor(unit));
+        return clientLeashes.containsKey(unit.id()) || leashes.containsKey(keyFor(unit));
     }
 
-    public static void updateAllRopeSkins(String skin) {
-        for (LeashData data : leashes.values()) {
-            if (data.rope != null) data.rope.setSkin(skin);
+    public static boolean isLocked(Unit unit) {
+        if (unit == null) return false;
+        ClientLeash c = clientLeashes.get(unit.id());
+        if (c != null) return c.locked;
+        LeashData d = leashes.get(keyFor(unit));
+        return d != null && d.locked;
+    }
+
+    public static boolean amOwner(Unit unit) {
+        if (unit == null || Vars.player == null) return false;
+        ClientLeash c = clientLeashes.get(unit.id());
+        if (c != null) {
+            Unit my = Vars.player.unit();
+            return my != null && c.ownerId == my.id();
         }
-        for (LeashRope rope : clientRopes.values()) {
-            rope.setSkin(skin);
+        LeashData d = leashes.get(keyFor(unit));
+        return d != null && d.ownerPlayerId == Vars.player.id();
+    }
+
+    public static String ownerNameOf(Unit unit) {
+        Unit owner = localOwnerForTarget(unit);
+        if (owner == null) return "?";
+        Player p = playerByUnit(owner);
+        return p != null ? p.name() : "Юнит #" + owner.id();
+    }
+
+    public static String skinNameOf(Unit unit) {
+        int idx = 0;
+        ClientLeash c = clientLeashes.get(unit.id());
+        if (c != null) {
+            idx = c.skin;
+        } else {
+            LeashData d = leashes.get(keyFor(unit));
+            if (d != null) idx = d.skin;
         }
+        if (idx < 0 || idx >= LeashRope.SKINS.length) idx = 0;
+        return LeashRope.SKINS[idx];
     }
 
     private static void update() {
         if (Vars.state == null || !Vars.state.isGame()) return;
 
         if (!Vars.net.client()) {
-            // Сервер / хост / одиночная игра: авторитетная симуляция
             syncTimer++;
 
             leashes.values().removeIf(data -> {
@@ -258,50 +373,52 @@ public final class LeashManager {
 
                 if (data.rope == null) {
                     data.rope = new LeashRope();
-                    data.rope.setSkin(LeashConfig.getRopeSkin());
-                    data.rope.init(owner, target);
+                    data.rope.setSkin(LeashRope.SKINS[data.skin]);
+                    data.rope.init(owner, target, data.locked ? LOCK_LENGTH : MAX_LENGTH);
                 }
-
+                data.rope.setLength(data.locked ? LOCK_LENGTH : MAX_LENGTH);
                 data.rope.update(owner, target);
 
+                float maxLen = data.locked ? LOCK_LENGTH : MAX_LENGTH;
                 float ropeLength = data.rope.getTotalLength();
-                if (ropeLength > MAX_LENGTH) {
-                    float excess = ropeLength - MAX_LENGTH;
-                    Vec2 dir = new Vec2(owner.x - target.x, owner.y - target.y);
+                Player tp = playerByUnit(target);
 
-                    if (dir.len() > 0.001f) {
-                        dir.nor();
-                        float pull = Math.min(excess * 0.2f, 8f);
-                        Player tp = playerByUnit(target);
-
-                        if (tp != null) {
-                            // Игрок-цель: принудительно двигаем и синхронизируем позицию
-                            target.move(dir.x * pull, dir.y * pull);
-                            target.vel.setZero();
-
-                            if (tp.con != null && Vars.net.server() && syncTimer % 3 == 0) {
-                                Call.setPosition(tp.con, target.x, target.y);
-                            }
-                        } else {
-                            // Юнит под ИИ: тянем скоростью
+                if (tp == null) {
+                    if (ropeLength > maxLen) {
+                        Vec2 dir = new Vec2(owner.x - target.x, owner.y - target.y);
+                        if (dir.len() > 0.001f) {
+                            dir.nor();
+                            float factor = data.locked ? LOCK_PULL_FACTOR : 0.2f;
+                            float cap = data.locked ? LOCK_PULL_CAP : 8f;
+                            float pull = Math.min((ropeLength - maxLen) * factor, cap);
                             target.vel.add(dir.x * pull, dir.y * pull);
                         }
+                    }
+                } else if (ropeLength > maxLen * CLAMP_FACTOR
+                        && tp.con != null
+                        && Vars.net.server()
+                        && syncTimer % CLAMP_INTERVAL == 0) {
+                    Vec2 dir = new Vec2(owner.x - target.x, owner.y - target.y);
+                    if (dir.len() > 0.001f) {
+                        dir.nor();
+                        float nx = owner.x - dir.x * maxLen;
+                        float ny = owner.y - dir.y * maxLen;
+                        target.set(nx, ny);
+                        Call.setPosition(tp.con, nx, ny);
                     }
                 }
 
                 return false;
             });
 
-            if (syncTimer % SYNC_INTERVAL == 0) {
-                broadcastSync();
-            }
+            if (syncTimer % SYNC_INTERVAL == 0) broadcastSync();
         } else {
-            // Клиент: симуляция визуальных верёвок
-            Iterator<Map.Entry<Integer, Integer>> it = clientLeashes.entrySet().iterator();
+            Iterator<Map.Entry<Integer, ClientLeash>> it = clientLeashes.entrySet().iterator();
             while (it.hasNext()) {
-                Map.Entry<Integer, Integer> e = it.next();
+                Map.Entry<Integer, ClientLeash> e = it.next();
+                ClientLeash c = e.getValue();
                 Unit target = Groups.unit.find(u -> u.id() == e.getKey());
-                Unit owner = Groups.unit.find(u -> u.id() == e.getValue());
+                Unit owner = Groups.unit.find(u -> u.id() == c.ownerId);
 
                 if (target == null || owner == null || target.dead() || owner.dead()) {
                     it.remove();
@@ -312,21 +429,62 @@ public final class LeashManager {
                 LeashRope rope = clientRopes.get(e.getKey());
                 if (rope == null) {
                     rope = new LeashRope();
-                    rope.setSkin(LeashConfig.getRopeSkin());
-                    rope.init(owner, target);
+                    rope.init(owner, target, c.locked ? LOCK_LENGTH : MAX_LENGTH);
                     clientRopes.put(e.getKey(), rope);
                 }
+                rope.setSkin(LeashRope.SKINS[Math.max(0, Math.min(c.skin, LeashRope.SKINS.length - 1))]);
+                rope.setLength(c.locked ? LOCK_LENGTH : MAX_LENGTH);
                 rope.update(owner, target);
             }
         }
 
-        // Камера следует за юнитом, если локального игрока тащат на поводке
-        if (!Vars.headless && Vars.player != null) {
-            Unit u = Vars.player.unit();
-            if (u != null && isLeashed(u)) {
-                Core.camera.position.set(u.x, u.y);
+        selfPullAndCamera();
+    }
+
+    private static void selfPullAndCamera() {
+        if (Vars.headless || Vars.player == null) return;
+
+        Unit u = Vars.player.unit();
+        if (u == null || u.dead()) return;
+
+        LeashRope myRope = localRopeForTarget(u);
+        if (myRope == null) return;
+
+        Unit owner = localOwnerForTarget(u);
+        if (owner == null || owner.dead()) return;
+
+        boolean locked = isLocked(u);
+        float maxLen = locked ? LOCK_LENGTH : MAX_LENGTH;
+        float factor = locked ? LOCK_PULL_FACTOR : SELF_PULL_FACTOR;
+        float cap = locked ? LOCK_PULL_CAP : SELF_PULL_CAP;
+
+        float len = myRope.getTotalLength();
+        if (len > maxLen) {
+            Vec2 dir = new Vec2(owner.x - u.x, owner.y - u.y);
+            if (dir.len() > 0.001f) {
+                dir.nor();
+                float pull = Math.min((len - maxLen) * factor, cap);
+                u.move(dir.x * pull, dir.y * pull);
             }
         }
+
+        Core.camera.position.set(u.x, u.y);
+    }
+
+    private static LeashRope localRopeForTarget(Unit u) {
+        if (Vars.net.client()) return clientRopes.get(u.id());
+        LeashData d = leashes.get(keyFor(u));
+        return d != null ? d.rope : null;
+    }
+
+    private static Unit localOwnerForTarget(Unit u) {
+        if (Vars.net.client()) {
+            ClientLeash c = clientLeashes.get(u.id());
+            if (c == null) return null;
+            return Groups.unit.find(x -> x.id() == c.ownerId);
+        }
+        LeashData d = leashes.get(keyFor(u));
+        return d != null ? resolveUnit(d.ownerPlayerId, d.ownerUnitId) : null;
     }
 
     private static void broadcastSync() {
@@ -336,6 +494,8 @@ public final class LeashManager {
         int n = leashes.size();
         p.targetIds = new int[n];
         p.ownerIds = new int[n];
+        p.skins = new int[n];
+        p.locked = new boolean[n];
 
         int i = 0;
         for (LeashData d : leashes.values()) {
@@ -344,12 +504,16 @@ public final class LeashManager {
             if (t == null || o == null) continue;
             p.targetIds[i] = t.id();
             p.ownerIds[i] = o.id();
+            p.skins[i] = d.skin;
+            p.locked[i] = d.locked;
             i++;
         }
 
         if (i != n) {
             p.targetIds = Arrays.copyOf(p.targetIds, i);
             p.ownerIds = Arrays.copyOf(p.ownerIds, i);
+            p.skins = Arrays.copyOf(p.skins, i);
+            p.locked = Arrays.copyOf(p.locked, i);
         }
 
         Vars.net.send(p, true);
@@ -372,55 +536,103 @@ public final class LeashManager {
     }
 
     private static void drawRope(LeashRope rope) {
-        Vec2[] points = rope.getPoints();
+        Vec2[] pts = rope.getPoints();
         String skin = rope.getSkin();
-        float stroke = rope.getStrokeWidth();
-        float nodeSize = rope.getNodeSize();
-
-        Color lineColor;
-        Color nodeColor;
 
         switch (skin) {
-            case "chain":
-                lineColor = Color.lightGray;
-                nodeColor = Color.gray;
+            case "energy": {
+                // Свечение
+                Draw.color(Color.cyan, 0.3f);
+                Lines.stroke(6f);
+                for (int i = 0; i < pts.length - 1; i++) {
+                    Lines.line(pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y);
+                }
+                // Молния-зигзаг
+                Draw.color(Color.white);
+                Lines.stroke(1.5f);
+                for (int i = 0; i < pts.length - 1; i++) {
+                    Vec2 a = pts[i], b = pts[i + 1];
+                    float px = -(b.y - a.y), py = b.x - a.x;
+                    float pl = Mathf.len(px, py);
+                    if (pl > 0.001f) {
+                        px /= pl;
+                        py /= pl;
+                    }
+                    float off = Mathf.sin(i * 2.5f + Time.time * 0.3f) * 2.5f;
+                    float mx = (a.x + b.x) / 2f + px * off;
+                    float my = (a.y + b.y) / 2f + py * off;
+                    Lines.line(a.x, a.y, mx, my);
+                    Lines.line(mx, my, b.x, b.y);
+                }
+                // Пульсирующие узлы
+                for (int i = 1; i < pts.length - 1; i++) {
+                    float r = 2f + Mathf.sin(Time.time * 0.2f + i) * 1f;
+                    Draw.color(Color.cyan);
+                    Fill.circle(pts[i].x, pts[i].y, r + 1.5f);
+                    Draw.color(Color.white);
+                    Fill.circle(pts[i].x, pts[i].y, r * 0.6f);
+                }
                 break;
-            case "energy":
-                lineColor = Color.cyan;
-                nodeColor = Color.white;
+            }
+            case "chain": {
+                Draw.color(Color.lightGray);
+                Lines.stroke(3f);
+                for (int i = 0; i < pts.length - 1; i++) {
+                    Lines.line(pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y);
+                    float mx = (pts[i].x + pts[i + 1].x) / 2f;
+                    float my = (pts[i].y + pts[i + 1].y) / 2f;
+                    Draw.color(Color.gray);
+                    Lines.stroke(1.5f);
+                    Lines.circle(mx, my, 3f);
+                    Draw.color(Color.lightGray);
+                    Lines.stroke(3f);
+                }
                 break;
-            case "leather":
-                lineColor = Color.brown;
-                nodeColor = Color.darkGray;
+            }
+            case "leather": {
+                Draw.color(Color.valueOf("5a3a22"));
+                Lines.stroke(5f);
+                for (int i = 0; i < pts.length - 1; i++) {
+                    Lines.line(pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y);
+                }
+                // Строчка
+                Draw.color(Color.valueOf("d8c8a8"));
+                for (int i = 1; i < pts.length - 1; i += 2) {
+                    Fill.circle(pts[i].x, pts[i].y, 1.2f);
+                }
                 break;
-            default:
-                lineColor = Color.valueOf("8b5a2b");
-                nodeColor = Color.orange;
+            }
+            default: {
+                // Витая верёвка: две пряди
+                for (int strand = 0; strand < 2; strand++) {
+                    Draw.color(strand == 0 ? Color.valueOf("c8a06a") : Color.valueOf("8b5a2b"));
+                    Lines.stroke(2f);
+                    for (int i = 0; i < pts.length - 1; i++) {
+                        Vec2 a = pts[i], b = pts[i + 1];
+                        float px = -(b.y - a.y), py = b.x - a.x;
+                        float pl = Mathf.len(px, py);
+                        if (pl > 0.001f) {
+                            px /= pl;
+                            py /= pl;
+                        }
+                        float o1 = Mathf.sin(i * 1.7f + strand * Mathf.PI) * 1.4f;
+                        float o2 = Mathf.sin((i + 1) * 1.7f + strand * Mathf.PI) * 1.4f;
+                        Lines.line(a.x + px * o1, a.y + py * o1, b.x + px * o2, b.y + py * o2);
+                    }
+                }
                 break;
-        }
-
-        Draw.color(lineColor);
-        Lines.stroke(stroke);
-        for (int i = 0; i < points.length - 1; i++) {
-            Lines.line(points[i].x, points[i].y, points[i + 1].x, points[i + 1].y);
-        }
-
-        Draw.color(nodeColor);
-        for (int i = 1; i < points.length - 1; i++) {
-            Fill.circle(points[i].x, points[i].y, nodeSize);
+            }
         }
 
         // Карабины на концах
         Draw.color(Color.lightGray);
         Lines.stroke(2f);
-        Lines.circle(points[0].x, points[0].y, 6f);
-        Lines.circle(points[points.length - 1].x, points[points.length - 1].y, 6f);
+        Lines.circle(pts[0].x, pts[0].y, 6f);
+        Lines.circle(pts[pts.length - 1].x, pts[pts.length - 1].y, 6f);
     }
 
     public static void attach(Unit target, Unit owner) {
-        if (target == null || owner == null || target == owner || target.dead() || owner.dead()) {
-            return;
-        }
+        if (target == null || owner == null || target == owner || target.dead() || owner.dead()) return;
 
         LeashData data = new LeashData();
         data.key = keyFor(target);
@@ -430,13 +642,13 @@ public final class LeashManager {
 
         data.targetPlayerId = targetPlayer != null ? targetPlayer.id() : -1;
         data.ownerPlayerId = ownerPlayer != null ? ownerPlayer.id() : -1;
-
         data.targetUnitId = target.id();
         data.ownerUnitId = owner.id();
+        data.skin = playerSkins.getOrDefault(data.ownerPlayerId, 0);
 
         data.rope = new LeashRope();
-        data.rope.setSkin(LeashConfig.getRopeSkin());
-        data.rope.init(owner, target);
+        data.rope.setSkin(LeashRope.SKINS[data.skin]);
+        data.rope.init(owner, target, MAX_LENGTH);
 
         leashes.put(data.key, data);
         broadcastSync();
@@ -492,12 +704,10 @@ public final class LeashManager {
                 if (u != null && !u.dead()) return u;
             }
         }
-
         if (unitId != -1) {
             Unit u = Groups.unit.find(un -> un.id() == unitId);
             if (u != null && !u.dead()) return u;
         }
-
         return null;
     }
 
@@ -518,12 +728,20 @@ public final class LeashManager {
         return "юниту #" + unit.id();
     }
 
+    private static final class ClientLeash {
+        int ownerId;
+        int skin;
+        boolean locked;
+    }
+
     private static final class LeashData {
         String key;
         int targetPlayerId = -1;
         int ownerPlayerId = -1;
         int targetUnitId = -1;
         int ownerUnitId = -1;
+        int skin = 0;
+        boolean locked = false;
         LeashRope rope = null;
     }
 }

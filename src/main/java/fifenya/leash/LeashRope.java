@@ -6,27 +6,21 @@ import mindustry.gen.Unit;
 
 public class LeashRope {
     public static final int SEGMENTS = 12;
-    public static final float SEGMENT_LENGTH = 8f;
     public static final float GRAVITY = 0.4f;
     public static final float DAMPING = 0.92f;
     public static final int ITERATIONS = 4;
-
     public static final String[] SKINS = {"default", "chain", "rope", "energy", "leather"};
 
-    private Vec2[] points;
-    private Vec2[] oldPoints;
-    private boolean[] pinned;
+    private final Vec2[] points = new Vec2[SEGMENTS];
+    private final Vec2[] oldPoints = new Vec2[SEGMENTS];
+    private final boolean[] pinned = new boolean[SEGMENTS];
+    private float segLen = 8f;
     private String skin = "default";
 
     public LeashRope() {
-        points = new Vec2[SEGMENTS];
-        oldPoints = new Vec2[SEGMENTS];
-        pinned = new boolean[SEGMENTS];
-
         for (int i = 0; i < SEGMENTS; i++) {
             points[i] = new Vec2();
             oldPoints[i] = new Vec2();
-            pinned[i] = false;
         }
     }
 
@@ -38,18 +32,18 @@ public class LeashRope {
         return skin;
     }
 
-    public void init(Unit owner, Unit target) {
-        Vec2 ownerPos = new Vec2(owner.x, owner.y);
-        Vec2 targetPos = new Vec2(target.x, target.y);
+    public void setLength(float length) {
+        segLen = Math.max(2f, length / (SEGMENTS - 1));
+    }
 
+    public void init(Unit owner, Unit target, float length) {
+        setLength(length);
         for (int i = 0; i < SEGMENTS; i++) {
             float t = (float) i / (SEGMENTS - 1);
-            points[i].set(ownerPos).lerp(targetPos, t);
+            points[i].set(owner.x + (target.x - owner.x) * t, owner.y + (target.y - owner.y) * t);
             oldPoints[i].set(points[i]);
+            pinned[i] = i == 0 || i == SEGMENTS - 1;
         }
-
-        pinned[0] = true;
-        pinned[SEGMENTS - 1] = true;
     }
 
     public void update(Unit owner, Unit target) {
@@ -77,18 +71,16 @@ public class LeashRope {
                 float dist = delta.len();
                 if (dist == 0) continue;
 
-                float diff = (SEGMENT_LENGTH - dist) / dist;
+                float diff = (segLen - dist) / dist;
 
                 if (!pinned[i] && !pinned[i + 1]) {
                     Vec2 offset = delta.scl(0.5f * diff);
                     p1.sub(offset);
                     p2.add(offset);
                 } else if (!pinned[i]) {
-                    Vec2 offset = delta.scl(diff);
-                    p1.sub(offset);
+                    p1.sub(delta.scl(diff));
                 } else if (!pinned[i + 1]) {
-                    Vec2 offset = delta.scl(diff);
-                    p2.add(offset);
+                    p2.add(delta.scl(diff));
                 }
             }
         }
@@ -110,17 +102,17 @@ public class LeashRope {
         switch (skin) {
             case "chain": return 3f;
             case "energy": return 2f;
-            case "leather": return 4f;
+            case "leather": return 5f;
             default: return 2.5f;
         }
     }
 
     public float getNodeSize() {
         switch (skin) {
-            case "chain": return 4f;
-            case "energy": return 3f;
-            case "leather": return 5f;
-            default: return 3.5f;
+            case "chain": return 3f;
+            case "energy": return 2.5f;
+            case "leather": return 1.2f;
+            default: return 2f;
         }
     }
 }

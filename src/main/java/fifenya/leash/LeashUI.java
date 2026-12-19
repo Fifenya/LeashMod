@@ -26,6 +26,8 @@ public class LeashUI {
 
         Player localPlayer = Vars.player;
         boolean isSelf = localPlayer != null && localPlayer.unit() == targetUnit;
+        boolean leashed = LeashManager.isLeashed(targetUnit);
+        boolean owner = LeashManager.amOwner(targetUnit);
 
         Table menu = new Table();
         menu.background(Styles.black6);
@@ -34,6 +36,14 @@ public class LeashUI {
         String title = targetPlayer != null ? targetPlayer.name() : "Юнит #" + targetUnit.id();
         menu.add("[accent]" + title).padBottom(8).row();
 
+        if (leashed) {
+            menu.add("[lightgray]Владелец: [accent]" + LeashManager.ownerNameOf(targetUnit)
+                    + " [lightgray](" + LeashManager.skinNameOf(targetUnit) + ")").row();
+            menu.add(LeashManager.isLocked(targetUnit)
+                    ? "[scarlet]Движение ограничено"
+                    : "[green]Движение свободно").row();
+        }
+
         if (isSelf) {
             TextButton detachAllBtn = new TextButton("Отцепить всех", Styles.cleart);
             detachAllBtn.clicked(() -> {
@@ -41,24 +51,28 @@ public class LeashUI {
                 hideMenu();
             });
             menu.add(detachAllBtn).width(220).height(44).row();
-        } else {
-            boolean isLeashed = LeashManager.isLeashed(targetUnit);
+        } else if (!leashed) {
+            TextButton attachBtn = new TextButton("Прицепить поводок", Styles.cleart);
+            attachBtn.clicked(() -> {
+                LeashManager.requestAttach(targetUnit);
+                hideMenu();
+            });
+            menu.add(attachBtn).width(220).height(44).row();
+        } else if (owner) {
+            TextButton lockBtn = new TextButton(LeashManager.isLocked(targetUnit)
+                    ? "Разрешить движение" : "Ограничить движение", Styles.cleart);
+            lockBtn.clicked(() -> {
+                LeashManager.requestToggleLock(targetUnit);
+                hideMenu();
+            });
+            menu.add(lockBtn).width(220).height(44).row();
 
-            if (!isLeashed) {
-                TextButton attachBtn = new TextButton("Прицепить поводок", Styles.cleart);
-                attachBtn.clicked(() -> {
-                    LeashManager.requestAttach(targetUnit);
-                    hideMenu();
-                });
-                menu.add(attachBtn).width(220).height(44).row();
-            } else {
-                TextButton detachBtn = new TextButton("Отцепить поводок", Styles.cleart);
-                detachBtn.clicked(() -> {
-                    LeashManager.requestDetach(targetUnit);
-                    hideMenu();
-                });
-                menu.add(detachBtn).width(220).height(44).row();
-            }
+            TextButton detachBtn = new TextButton("Отцепить поводок", Styles.cleart);
+            detachBtn.clicked(() -> {
+                LeashManager.requestDetach(targetUnit);
+                hideMenu();
+            });
+            menu.add(detachBtn).width(220).height(44).row();
         }
 
         TextButton settingsBtn = new TextButton("Настройки", Styles.cleart);
@@ -78,13 +92,10 @@ public class LeashUI {
         float screenHeight = Core.graphics.getHeight();
         float finalX = Mathf.clamp(screenX - menu.getWidth() / 2, 0, screenWidth - menu.getWidth());
         float finalY = Mathf.clamp(screenY - menu.getHeight(), 0, screenHeight - menu.getHeight());
-
         menu.setPosition(finalX, finalY);
 
         menu.update(() -> {
-            if (targetUnit.dead() || !targetUnit.isAdded()) {
-                hideMenu();
-            }
+            if (targetUnit.dead() || !targetUnit.isAdded()) hideMenu();
         });
 
         Core.scene.add(menu);
@@ -123,8 +134,12 @@ public class LeashUI {
                 }
 
                 if (LeashManager.isLeashed(nearest)) {
-                    LeashManager.requestDetach(nearest);
-                    Vars.player.sendMessage("[green]Поводок отцеплен.");
+                    if (LeashManager.amOwner(nearest)) {
+                        LeashManager.requestDetach(nearest);
+                        Vars.player.sendMessage("[green]Поводок отцеплен.");
+                    } else {
+                        Vars.player.sendMessage("[scarlet]Это чужой поводок.");
+                    }
                 } else {
                     LeashManager.requestAttach(nearest);
                     Vars.player.sendMessage("[green]Поводок прицеплен к " + LeashManager.describe(nearest));
@@ -145,16 +160,13 @@ public class LeashUI {
         table.setPosition(x, y);
 
         table.update(() -> {
-            // Кнопка видна только в игре, в меню её нет
             table.visible = Vars.state.isGame();
 
             float maxW = Math.max(0, Core.graphics.getWidth() - table.getWidth());
             float maxH = Math.max(0, Core.graphics.getHeight() - table.getHeight());
             float newX = Mathf.clamp(table.x, 0, maxW);
             float newY = Mathf.clamp(table.y, 0, maxH);
-            if (table.x != newX || table.y != newY) {
-                table.setPosition(newX, newY);
-            }
+            if (table.x != newX || table.y != newY) table.setPosition(newX, newY);
         });
 
         try {
@@ -196,9 +208,7 @@ public class LeashUI {
 
             @Override
             public void touchUp(InputEvent event, float x, float y, int pointer, KeyCode button) {
-                if (dragSuppress) {
-                    LeashConfig.saveButtonPosition(table.x, table.y);
-                }
+                if (dragSuppress) LeashConfig.saveButtonPosition(table.x, table.y);
             }
         });
     }
@@ -210,23 +220,22 @@ public class LeashUI {
         dialog.background(Styles.black8);
         dialog.defaults().pad(10);
 
-        dialog.add("[accent]Настройки поводка").padBottom(20).row();
-        dialog.add("Текстура верёвки:").padBottom(10).row();
+        dialog.add("[accent]Настройки поводка").padBottom(10).row();
+        dialog.add("[lightgray]Ваш стиль виден всем на ваших поводках").padBottom(10).row();
 
         Table skinsTable = new Table();
         skinsTable.defaults().pad(5);
 
         String currentSkin = LeashConfig.getRopeSkin();
 
-        for (String skin : LeashRope.SKINS) {
+        for (int i = 0; i < LeashRope.SKINS.length; i++) {
+            final int idx = i;
+            String skin = LeashRope.SKINS[i];
             TextButton skinBtn = new TextButton(skin, Styles.cleart);
-            if (skin.equals(currentSkin)) {
-                skinBtn.setColor(Color.green);
-            }
+            if (skin.equals(currentSkin)) skinBtn.setColor(Color.green);
 
             skinBtn.clicked(() -> {
-                LeashConfig.saveRopeSkin(skin);
-                LeashManager.updateAllRopeSkins(skin);
+                LeashManager.setMySkin(idx);
                 hideSettings();
                 showSettings();
             });
@@ -243,17 +252,15 @@ public class LeashUI {
                 leashButton.setPosition(Core.graphics.getWidth() - 140, Core.graphics.getHeight() - 60);
             }
         });
-        dialog.add(resetBtn).width(220).height(44).padTop(20).row();
+        dialog.add(resetBtn).width(220).height(44).padTop(10).row();
 
         TextButton closeBtn = new TextButton("Закрыть", Styles.cleart);
         closeBtn.clicked(() -> hideSettings());
         dialog.add(closeBtn).width(220).height(44);
 
         dialog.pack();
-
-        float centerX = (Core.graphics.getWidth() - dialog.getWidth()) / 2;
-        float centerY = (Core.graphics.getHeight() - dialog.getHeight()) / 2;
-        dialog.setPosition(centerX, centerY);
+        dialog.setPosition((Core.graphics.getWidth() - dialog.getWidth()) / 2,
+                (Core.graphics.getHeight() - dialog.getHeight()) / 2);
 
         Core.scene.add(dialog);
         settingsDialog = dialog;
