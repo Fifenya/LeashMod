@@ -222,7 +222,7 @@ public class LeashUI {
 
         dialog.add("[accent]Настройки поводка").padBottom(10).row();
         dialog.add("[lightgray]Стиль применяется только к вашим поводкам.").padBottom(4).row();
-        dialog.add("[lightgray]Поводок на вас окрашен в стиль его владельца.").padBottom(10).row();.padBottom(10).row();
+        dialog.add("[lightgray]Поводок на вас окрашен в стиль его владельца.").padBottom(10).row();
 
         Table skinsTable = new Table();
         skinsTable.defaults().pad(5);
