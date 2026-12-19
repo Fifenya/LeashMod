@@ -33,10 +33,9 @@ public final class LeashManager {
 
     private static final float SELF_PULL_FACTOR = 0.12f;
     private static final float SELF_PULL_CAP = 5f;
-    private static final float LOCK_PULL_FACTOR = 0.35f;
-    private static final float LOCK_PULL_CAP = 10f;
     private static final float CLAMP_FACTOR = 2.5f;
     private static final int CLAMP_INTERVAL = 30;
+    private static final int LOCK_SYNC_INTERVAL = 6;
     private static final int SYNC_INTERVAL = 120;
 
     private static final ConcurrentHashMap<String, LeashData> leashes = new ConcurrentHashMap<>();
@@ -94,7 +93,8 @@ public final class LeashManager {
         return locked && shorten ? LOCK_LENGTH : MAX_LENGTH;
     }
 
-    public static void handleSync(int[] targets, int[] owners, int[] skins, boolean[] locked, boolean[] shorten) {
+    public static void handleSync(int[] targets, int[] owners, int[] skins, boolean[] locked,
+                                  boolean[] shorten, float[] lockX, float[] lockY) {
         clientLeashes.clear();
         for (int i = 0; i < targets.length; i++) {
             ClientLeash c = new ClientLeash();
@@ -102,6 +102,8 @@ public final class LeashManager {
             c.skin = skins[i];
             c.locked = locked[i];
             c.shorten = shorten[i];
+            c.lockOffX = lockX[i];
+            c.lockOffY = lockY[i];
             clientLeashes.put(targets[i], c);
         }
         clientRopes.keySet().removeIf(id -> !clientLeashes.containsKey(id));
@@ -269,7 +271,17 @@ public final class LeashManager {
         LeashData d = leashes.get(keyFor(target));
         if (d == null) return;
         if (requester != null && d.ownerPlayerId != requester.id()) return;
+
         d.locked = lock;
+
+        if (lock) {
+            Unit owner = resolveUnit(d.ownerPlayerId, d.ownerUnitId);
+            if (owner != null) {
+                d.lockOffX = target.x - owner.x;
+                d.lockOffY = target.y - owner.y;
+            }
+        }
+
         if (d.rope != null) {
             d.rope.setLength(effectiveLength(lock, playerLockShorten.getOrDefault(d.ownerPlayerId, true)));
         }
@@ -455,32 +467,41 @@ public final class LeashManager {
                 data.rope.setLength(maxLen);
                 data.rope.update(owner, target);
 
-                float dist = Mathf.dst(owner.x, owner.y, target.x, target.y);
-                Player tp = playerByUnit(target);
-                float scale = pullScale(LeashRope.SKINS[data.skin]);
+                if (data.locked) {
+                    // Ограничение: собственное движение отключено, жёсткая переноска
+                    target.set(owner.x + data.lockOffX, owner.y + data.lockOffY);
+                    target.vel.setZero();
 
-                if (tp == null) {
-                    if (dist > maxLen) {
+                    Player tp = playerByUnit(target);
+                    if (tp != null && tp.con != null && Vars.net.server() && syncTimer % LOCK_SYNC_INTERVAL == 0) {
+                        Call.setPosition(tp.con, target.x, target.y);
+                    }
+                } else {
+                    float dist = Mathf.dst(owner.x, owner.y, target.x, target.y);
+                    Player tp = playerByUnit(target);
+                    float scale = pullScale(LeashRope.SKINS[data.skin]);
+
+                    if (tp == null) {
+                        if (dist > maxLen) {
+                            Vec2 dir = new Vec2(owner.x - target.x, owner.y - target.y);
+                            if (dir.len() > 0.001f) {
+                                dir.nor();
+                                float pull = Math.min((dist - maxLen) * 0.2f * scale, 8f * scale);
+                                target.vel.add(dir.x * pull, dir.y * pull);
+                            }
+                        }
+                    } else if (dist > maxLen * CLAMP_FACTOR
+                            && tp.con != null
+                            && Vars.net.server()
+                            && syncTimer % CLAMP_INTERVAL == 0) {
                         Vec2 dir = new Vec2(owner.x - target.x, owner.y - target.y);
                         if (dir.len() > 0.001f) {
                             dir.nor();
-                            float factor = (data.locked ? LOCK_PULL_FACTOR : 0.2f) * scale;
-                            float cap = (data.locked ? LOCK_PULL_CAP : 8f) * scale;
-                            float pull = Math.min((dist - maxLen) * factor, cap);
-                            target.vel.add(dir.x * pull, dir.y * pull);
+                            float nx = owner.x - dir.x * maxLen;
+                            float ny = owner.y - dir.y * maxLen;
+                            target.set(nx, ny);
+                            Call.setPosition(tp.con, nx, ny);
                         }
-                    }
-                } else if (dist > maxLen * CLAMP_FACTOR
-                        && tp.con != null
-                        && Vars.net.server()
-                        && syncTimer % CLAMP_INTERVAL == 0) {
-                    Vec2 dir = new Vec2(owner.x - target.x, owner.y - target.y);
-                    if (dir.len() > 0.001f) {
-                        dir.nor();
-                        float nx = owner.x - dir.x * maxLen;
-                        float ny = owner.y - dir.y * maxLen;
-                        target.set(nx, ny);
-                        Call.setPosition(tp.con, nx, ny);
                     }
                 }
 
@@ -530,19 +551,36 @@ public final class LeashManager {
         if (owner == null || owner.dead()) return;
 
         boolean locked = isLocked(u);
-        boolean shorten = localShortenForTarget(u);
-        float maxLen = effectiveLength(locked, shorten);
-        float scale = pullScale(myRope.getSkin());
-        float factor = (locked ? LOCK_PULL_FACTOR : SELF_PULL_FACTOR) * scale;
-        float cap = (locked ? LOCK_PULL_CAP : SELF_PULL_CAP) * scale;
 
-        float dist = Mathf.dst(owner.x, owner.y, u.x, u.y);
-        if (dist > maxLen) {
-            Vec2 dir = new Vec2(owner.x - u.x, owner.y - u.y);
-            if (dir.len() > 0.001f) {
-                dir.nor();
-                float pull = Math.min((dist - maxLen) * factor, cap);
-                u.move(dir.x * pull, dir.y * pull);
+        if (locked) {
+            // Отключаем собственное движение: перетираем ввод позицией переноски
+            float ox, oy;
+            if (Vars.net.client()) {
+                ClientLeash c = clientLeashes.get(u.id());
+                ox = c != null ? c.lockOffX : 0f;
+                oy = c != null ? c.lockOffY : 0f;
+            } else {
+                LeashData d = leashes.get(keyFor(u));
+                ox = d != null ? d.lockOffX : 0f;
+                oy = d != null ? d.lockOffY : 0f;
+            }
+            u.set(owner.x + ox, owner.y + oy);
+            u.vel.setZero();
+        } else {
+            boolean shorten = localShortenForTarget(u);
+            float maxLen = effectiveLength(false, shorten);
+            float scale = pullScale(myRope.getSkin());
+            float factor = SELF_PULL_FACTOR * scale;
+            float cap = SELF_PULL_CAP * scale;
+
+            float dist = Mathf.dst(owner.x, owner.y, u.x, u.y);
+            if (dist > maxLen) {
+                Vec2 dir = new Vec2(owner.x - u.x, owner.y - u.y);
+                if (dir.len() > 0.001f) {
+                    dir.nor();
+                    float pull = Math.min((dist - maxLen) * factor, cap);
+                    u.move(dir.x * pull, dir.y * pull);
+                }
             }
         }
 
@@ -584,6 +622,8 @@ public final class LeashManager {
         p.skins = new int[n];
         p.locked = new boolean[n];
         p.shorten = new boolean[n];
+        p.lockX = new float[n];
+        p.lockY = new float[n];
 
         int i = 0;
         for (LeashData d : leashes.values()) {
@@ -595,6 +635,8 @@ public final class LeashManager {
             p.skins[i] = d.skin;
             p.locked[i] = d.locked;
             p.shorten[i] = playerLockShorten.getOrDefault(d.ownerPlayerId, true);
+            p.lockX[i] = d.lockOffX;
+            p.lockY[i] = d.lockOffY;
             i++;
         }
 
@@ -604,6 +646,8 @@ public final class LeashManager {
             p.skins = Arrays.copyOf(p.skins, i);
             p.locked = Arrays.copyOf(p.locked, i);
             p.shorten = Arrays.copyOf(p.shorten, i);
+            p.lockX = Arrays.copyOf(p.lockX, i);
+            p.lockY = Arrays.copyOf(p.lockY, i);
         }
 
         Vars.net.send(p, true);
@@ -821,6 +865,8 @@ public final class LeashManager {
         int skin;
         boolean locked;
         boolean shorten;
+        float lockOffX;
+        float lockOffY;
     }
 
     private static final class LeashData {
@@ -831,6 +877,8 @@ public final class LeashManager {
         int ownerUnitId = -1;
         int skin = 0;
         boolean locked = false;
+        float lockOffX = 0f;
+        float lockOffY = 0f;
         LeashRope rope = null;
     }
 }
