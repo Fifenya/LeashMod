@@ -10,8 +10,6 @@ public class LeashSyncPacket extends Packet {
     public int[] skins = new int[0];
     public boolean[] locked = new boolean[0];
     public boolean[] shorten = new boolean[0];
-    public float[] lockX = new float[0];
-    public float[] lockY = new float[0];
 
     @Override
     public void write(Writes write) {
@@ -22,8 +20,6 @@ public class LeashSyncPacket extends Packet {
             write.b(skins[i]);
             write.b(locked[i] ? 1 : 0);
             write.b(shorten[i] ? 1 : 0);
-            write.f(lockX[i]);
-            write.f(lockY[i]);
         }
     }
 
@@ -35,21 +31,17 @@ public class LeashSyncPacket extends Packet {
         skins = new int[n];
         locked = new boolean[n];
         shorten = new boolean[n];
-        lockX = new float[n];
-        lockY = new float[n];
         for (int i = 0; i < n; i++) {
             targetIds[i] = read.i();
             ownerIds[i] = read.i();
             skins[i] = read.b();
             locked[i] = read.b() == 1;
             shorten[i] = read.b() == 1;
-            lockX[i] = read.f();
-            lockY[i] = read.f();
         }
     }
 
     @Override
     public void handleClient() {
-        LeashManager.handleSync(targetIds, ownerIds, skins, locked, shorten, lockX, lockY);
+        LeashManager.handleSync(targetIds, ownerIds, skins, locked, shorten);
     }
 }
