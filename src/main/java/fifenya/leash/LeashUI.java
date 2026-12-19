@@ -16,7 +16,7 @@ public class LeashUI {
         if (targetUnit == null || targetUnit.dead()) return;
 
         Table menu = new Table();
-        menu.background(mindustry.ui.Tex.pane);
+        // Убрали background - таблица будет прозрачной
         menu.defaults().pad(6);
 
         String title = targetPlayer != null ? targetPlayer.name() : "Юнит #" + targetUnit.id();
