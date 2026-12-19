@@ -4,12 +4,14 @@ import arc.Core;
 import arc.Events;
 import arc.graphics.Color;
 import arc.graphics.g2d.Draw;
+import arc.graphics.g2d.Fill;
 import arc.graphics.g2d.Lines;
 import arc.math.Mathf;
 import arc.math.geom.Vec2;
 import arc.util.CommandHandler;
 import arc.util.Log;
 import mindustry.Vars;
+import mindustry.game.EventType.ClientLoadEvent;
 import mindustry.game.EventType.TapEvent;
 import mindustry.game.EventType.Trigger;
 import mindustry.game.EventType.WorldLoadEvent;
@@ -17,16 +19,15 @@ import mindustry.gen.Call;
 import mindustry.gen.Groups;
 import mindustry.gen.Player;
 import mindustry.gen.Unit;
+import mindustry.ui.Styles;
 
 import java.util.concurrent.ConcurrentHashMap;
 
 public final class LeashManager {
-    public static final float MAX_LENGTH = 80f;
-    public static final float MIN_LENGTH = 12f;
+    public static final float MAX_LENGTH = 120f;
     public static final float TAP_RADIUS = 24f;
 
     private static final ConcurrentHashMap<String, LeashData> leashes = new ConcurrentHashMap<>();
-
     private static boolean initialized = false;
 
     private LeashManager() {
@@ -40,6 +41,57 @@ public final class LeashManager {
         Events.run(Trigger.draw, LeashManager::draw);
         Events.on(TapEvent.class, LeashManager::onTap);
         Events.on(WorldLoadEvent.class, e -> registerPacketHandlers());
+        Events.on(ClientLoadEvent.class, e -> addLeashButton());
+    }
+
+    public static void addLeashButton() {
+        Core.app.post(() -> {
+            try {
+                var hudGroup = Vars.ui.hudGroup;
+                if (hudGroup == null) return;
+
+                var table = new arc.scene.ui.layout.Table();
+                table.background(Styles.black6);
+                table.defaults().pad(4);
+
+                var leashBtn = new arc.scene.ui.TextButton("Поводок", Styles.cleart);
+                leashBtn.clicked(() -> {
+                    if (Vars.player != null) {
+                        Unit owner = Vars.player.unit();
+                        if (owner == null) {
+                            Vars.player.sendMessage("[scarlet]Вы должны управлять юнитом.");
+                            return;
+                        }
+
+                        Unit nearest = findNearestUnit(owner, 240f);
+                        if (nearest == null) {
+                            Vars.player.sendMessage("[scarlet]Нет целей поблизости.");
+                            return;
+                        }
+
+                        if (isLeashed(nearest)) {
+                            requestDetach(nearest);
+                            Vars.player.sendMessage("[green]Поводок отцеплен.");
+                        } else {
+                            requestAttach(nearest);
+                            Vars.player.sendMessage("[green]Поводок прицеплен к " + describe(nearest));
+                        }
+                    }
+                });
+
+                table.add(leashBtn).width(120).height(40);
+                table.pack();
+                table.setPosition(Core.graphics.getWidth() - 140, Core.graphics.getHeight() - 60);
+                table.update(() -> {
+                    table.setPosition(Core.graphics.getWidth() - 140, Core.graphics.getHeight() - 60);
+                });
+
+                Core.scene.add(table);
+                Log.info("[Leash] Кнопка поводка добавлена в интерфейс.");
+            } catch (Exception e) {
+                Log.err("[Leash] Ошибка добавления кнопки: " + e.getMessage());
+            }
+        });
     }
 
     public static void registerClientCommands(CommandHandler handler) {
@@ -63,21 +115,7 @@ public final class LeashManager {
                     } catch (NumberFormatException ignored) {
                     }
                 }
-
-                final float r = radius;
-                final Unit[] best = new Unit[1];
-                final float[] bestDist = {Float.MAX_VALUE};
-
-                Groups.unit.each(u -> {
-                    if (u == owner || u.dead()) return;
-                    float d = Mathf.dst(u.x, u.y, owner.x, owner.y);
-                    if (d <= r && d < bestDist[0]) {
-                        bestDist[0] = d;
-                        best[0] = u;
-                    }
-                });
-
-                target = best[0];
+                target = findNearestUnit(owner, radius);
             } else {
                 target = findTarget(query);
             }
@@ -148,8 +186,6 @@ public final class LeashManager {
                 Log.err("[Leash] Ошибка обработки leash-detach: " + e.getMessage());
             }
         });
-
-        Log.info("[Leash] Серверные обработчики пакетов зарегистрированы.");
     }
 
     private static void onTap(TapEvent event) {
@@ -228,9 +264,19 @@ public final class LeashManager {
                 return true;
             }
 
-            target.x = owner.x + data.offsetX;
-            target.y = owner.y + data.offsetY;
-            target.vel.setZero();
+            if (data.rope == null) {
+                data.rope = new LeashRope();
+                data.rope.init(owner, target);
+            }
+
+            data.rope.update(owner, target);
+
+            float ropeLength = data.rope.getTotalLength();
+            if (ropeLength > MAX_LENGTH) {
+                float pullStrength = (ropeLength - MAX_LENGTH) * 0.1f;
+                Vec2 dir = new Vec2(owner.x - target.x, owner.y - target.y).nor();
+                target.vel.add(dir.scl(pullStrength));
+            }
 
             return false;
         });
@@ -239,14 +285,19 @@ public final class LeashManager {
     private static void draw() {
         if (Vars.headless || Vars.state == null || !Vars.state.isGame()) return;
 
-        Draw.color(Color.orange);
+        Draw.color(Color.brown);
+        Lines.stroke(2f);
 
         for (LeashData data : leashes.values()) {
-            Unit target = resolveUnit(data.targetPlayerId, data.targetUnitId);
-            Unit owner = resolveUnit(data.ownerPlayerId, data.ownerUnitId);
+            if (data.rope == null) continue;
 
-            if (target != null && owner != null && !target.dead() && !owner.dead()) {
-                Lines.line(target.x, target.y, owner.x, owner.y);
+            Vec2[] points = data.rope.getPoints();
+            for (int i = 0; i < points.length - 1; i++) {
+                Lines.line(points[i].x, points[i].y, points[i + 1].x, points[i + 1].y);
+            }
+
+            for (Vec2 p : points) {
+                Fill.circle(p.x, p.y, 2f);
             }
         }
 
@@ -270,23 +321,26 @@ public final class LeashManager {
         data.targetUnitId = target.id();
         data.ownerUnitId = owner.id();
 
-        float dx = target.x - owner.x;
-        float dy = target.y - owner.y;
-        float len = Mathf.len(dx, dy);
-
-        if (len < MIN_LENGTH) {
-            dx = -MIN_LENGTH;
-            dy = 0f;
-        } else if (len > MAX_LENGTH) {
-            float scale = MAX_LENGTH / len;
-            dx *= scale;
-            dy *= scale;
-        }
-
-        data.offsetX = dx;
-        data.offsetY = dy;
+        data.rope = new LeashRope();
+        data.rope.init(owner, target);
 
         leashes.put(data.key, data);
+    }
+
+    private static Unit findNearestUnit(Unit owner, float radius) {
+        final Unit[] best = new Unit[1];
+        final float[] bestDist = {Float.MAX_VALUE};
+
+        Groups.unit.each(u -> {
+            if (u == owner || u.dead()) return;
+            float d = Mathf.dst(u.x, u.y, owner.x, owner.y);
+            if (d <= radius && d < bestDist[0]) {
+                bestDist[0] = d;
+                best[0] = u;
+            }
+        });
+
+        return best[0];
     }
 
     private static Unit findTarget(String query) {
@@ -355,7 +409,6 @@ public final class LeashManager {
         int ownerPlayerId = -1;
         int targetUnitId = -1;
         int ownerUnitId = -1;
-        float offsetX;
-        float offsetY;
+        LeashRope rope = null;
     }
 }
