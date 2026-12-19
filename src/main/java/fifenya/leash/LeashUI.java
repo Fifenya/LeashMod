@@ -2,13 +2,12 @@ package fifenya.leash;
 
 import arc.Core;
 import arc.graphics.Color;
-import arc.scene.ui.layout.Table;
-import arc.scene.ui.TextButton;
-import arc.scene.ui.Label;
-import arc.scene.event.InputEvent;
-import arc.scene.event.InputListener;
 import arc.input.KeyCode;
 import arc.math.Mathf;
+import arc.scene.event.InputEvent;
+import arc.scene.event.InputListener;
+import arc.scene.ui.TextButton;
+import arc.scene.ui.layout.Table;
 import mindustry.Vars;
 import mindustry.gen.Player;
 import mindustry.gen.Unit;
@@ -18,6 +17,7 @@ public class LeashUI {
     private static Table currentMenu = null;
     private static Table leashButton = null;
     private static Table settingsDialog = null;
+    private static boolean dragSuppress = false;
 
     public static void showMenu(Unit targetUnit, Player targetPlayer, float screenX, float screenY) {
         hideMenu();
@@ -74,13 +74,10 @@ public class LeashUI {
 
         menu.pack();
 
-        float menuWidth = menu.getWidth();
-        float menuHeight = menu.getHeight();
         float screenWidth = Core.graphics.getWidth();
         float screenHeight = Core.graphics.getHeight();
-
-        float finalX = Mathf.clamp(screenX - menuWidth / 2, 0, screenWidth - menuWidth);
-        float finalY = Mathf.clamp(screenY - menuHeight, 0, screenHeight - menuHeight);
+        float finalX = Mathf.clamp(screenX - menu.getWidth() / 2, 0, screenWidth - menu.getWidth());
+        float finalY = Mathf.clamp(screenY - menu.getHeight(), 0, screenHeight - menu.getHeight());
 
         menu.setPosition(finalX, finalY);
 
@@ -110,6 +107,8 @@ public class LeashUI {
 
         TextButton btn = new TextButton("Поводок", Styles.cleart);
         btn.clicked(() -> {
+            if (dragSuppress) return;
+
             if (Vars.player != null) {
                 Unit owner = Vars.player.unit();
                 if (owner == null) {
@@ -141,54 +140,65 @@ public class LeashUI {
         float x = LeashConfig.hasPosition() ? LeashConfig.getButtonX() : Core.graphics.getWidth() - 140;
         float y = LeashConfig.hasPosition() ? LeashConfig.getButtonY() : Core.graphics.getHeight() - 60;
 
-        x = Mathf.clamp(x, 0, Core.graphics.getWidth() - table.getWidth());
-        y = Mathf.clamp(y, 0, Core.graphics.getHeight() - table.getHeight());
-
+        x = Mathf.clamp(x, 0, Math.max(0, Core.graphics.getWidth() - table.getWidth()));
+        y = Mathf.clamp(y, 0, Math.max(0, Core.graphics.getHeight() - table.getHeight()));
         table.setPosition(x, y);
 
         table.update(() -> {
-            float maxW = Core.graphics.getWidth() - table.getWidth();
-            float maxH = Core.graphics.getHeight() - table.getHeight();
+            // Кнопка видна только в игре, в меню её нет
+            table.visible = Vars.state.isGame();
 
+            float maxW = Math.max(0, Core.graphics.getWidth() - table.getWidth());
+            float maxH = Math.max(0, Core.graphics.getHeight() - table.getHeight());
             float newX = Mathf.clamp(table.x, 0, maxW);
             float newY = Mathf.clamp(table.y, 0, maxH);
-
             if (table.x != newX || table.y != newY) {
                 table.setPosition(newX, newY);
             }
         });
 
-        Core.scene.add(table);
+        try {
+            Vars.ui.hudGroup.addChild(table);
+        } catch (Throwable t) {
+            Core.scene.add(table);
+        }
+
         leashButton = table;
     }
 
     private static void makeDraggable(Table table) {
-        final float[] lastX = {0}, lastY = {0};
-        final boolean[] dragging = {false};
+        final float[] last = {0, 0};
+        final float[] moved = {0};
 
         table.addListener(new InputListener() {
             @Override
             public boolean touchDown(InputEvent event, float x, float y, int pointer, KeyCode button) {
-                dragging[0] = true;
-                lastX[0] = x;
-                lastY[0] = y;
+                last[0] = x;
+                last[1] = y;
+                moved[0] = 0;
+                dragSuppress = false;
                 return true;
             }
 
             @Override
             public void touchDragged(InputEvent event, float x, float y, int pointer) {
-                if (!dragging[0]) return;
+                float dx = x - last[0];
+                float dy = y - last[1];
+                last[0] = x;
+                last[1] = y;
+                moved[0] += Math.abs(dx) + Math.abs(dy);
 
-                float dx = x - lastX[0];
-                float dy = y - lastY[0];
-
-                table.setPosition(table.x + dx, table.y + dy);
-                LeashConfig.saveButtonPosition(table.x, table.y);
+                if (moved[0] > 8f) {
+                    dragSuppress = true;
+                    table.setPosition(table.x + dx, table.y + dy);
+                }
             }
 
             @Override
             public void touchUp(InputEvent event, float x, float y, int pointer, KeyCode button) {
-                dragging[0] = false;
+                if (dragSuppress) {
+                    LeashConfig.saveButtonPosition(table.x, table.y);
+                }
             }
         });
     }
@@ -201,15 +211,15 @@ public class LeashUI {
         dialog.defaults().pad(10);
 
         dialog.add("[accent]Настройки поводка").padBottom(20).row();
-
         dialog.add("Текстура верёвки:").padBottom(10).row();
 
         Table skinsTable = new Table();
         skinsTable.defaults().pad(5);
 
+        String currentSkin = LeashConfig.getRopeSkin();
+
         for (String skin : LeashRope.SKINS) {
             TextButton skinBtn = new TextButton(skin, Styles.cleart);
-            String currentSkin = LeashConfig.getRopeSkin();
             if (skin.equals(currentSkin)) {
                 skinBtn.setColor(Color.green);
             }
@@ -241,11 +251,8 @@ public class LeashUI {
 
         dialog.pack();
 
-        float dialogWidth = dialog.getWidth();
-        float dialogHeight = dialog.getHeight();
-        float centerX = (Core.graphics.getWidth() - dialogWidth) / 2;
-        float centerY = (Core.graphics.getHeight() - dialogHeight) / 2;
-
+        float centerX = (Core.graphics.getWidth() - dialog.getWidth()) / 2;
+        float centerY = (Core.graphics.getHeight() - dialog.getHeight()) / 2;
         dialog.setPosition(centerX, centerY);
 
         Core.scene.add(dialog);

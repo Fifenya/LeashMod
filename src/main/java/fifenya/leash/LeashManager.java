@@ -20,13 +20,21 @@ import mindustry.gen.Groups;
 import mindustry.gen.Player;
 import mindustry.gen.Unit;
 
+import java.util.Arrays;
+import java.util.Iterator;
+import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
 public final class LeashManager {
     public static final float MAX_LENGTH = 120f;
     public static final float TAP_RADIUS = 24f;
+    private static final int SYNC_INTERVAL = 30;
 
     private static final ConcurrentHashMap<String, LeashData> leashes = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, Integer> clientLeashes = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, LeashRope> clientRopes = new ConcurrentHashMap<>();
+
+    private static int syncTimer = 0;
     private static boolean initialized = false;
 
     private LeashManager() {
@@ -36,11 +44,25 @@ public final class LeashManager {
         if (initialized) return;
         initialized = true;
 
+        try {
+            Vars.net.registerPacket(LeashSyncPacket::new);
+        } catch (Throwable t) {
+            Log.err("[Leash] Не удалось зарегистрировать пакет: " + t.getMessage());
+        }
+
         Events.run(Trigger.update, LeashManager::update);
         Events.run(Trigger.draw, LeashManager::draw);
         Events.on(TapEvent.class, LeashManager::onTap);
         Events.on(WorldLoadEvent.class, e -> registerPacketHandlers());
         Events.on(ClientLoadEvent.class, e -> Core.app.post(LeashUI::addLeashButton));
+    }
+
+    public static void handleSync(int[] targets, int[] owners) {
+        clientLeashes.clear();
+        for (int i = 0; i < targets.length && i < owners.length; i++) {
+            clientLeashes.put(targets[i], owners[i]);
+        }
+        clientRopes.keySet().removeIf(id -> !clientLeashes.containsKey(id));
     }
 
     public static void registerClientCommands(CommandHandler handler) {
@@ -95,6 +117,7 @@ public final class LeashManager {
 
             String key = keyFor(target);
             if (leashes.remove(key) != null) {
+                broadcastSync();
                 player.sendMessage("[green]Поводок отцеплен от " + describe(target));
             } else {
                 player.sendMessage("[scarlet]Эта цель не была на поводке.");
@@ -113,7 +136,6 @@ public final class LeashManager {
 
                 if (target != null && owner != null && target != owner && !target.dead() && !owner.dead()) {
                     attach(target, owner);
-                    Log.info("[Leash] @ прицепил поводок к @", player.name(), describe(target));
                 }
             } catch (Exception e) {
                 Log.err("[Leash] Ошибка обработки leash-attach: " + e.getMessage());
@@ -128,7 +150,7 @@ public final class LeashManager {
                 if (target != null) {
                     String key = keyFor(target);
                     if (leashes.remove(key) != null) {
-                        Log.info("[Leash] @ отцепил поводок от @", player.name(), describe(target));
+                        broadcastSync();
                     }
                 }
             } catch (Exception e) {
@@ -139,6 +161,8 @@ public final class LeashManager {
 
     private static void onTap(TapEvent event) {
         if (Vars.headless) return;
+        // Меню открывает только тот, кто действительно нажал
+        if (event.player != Vars.player) return;
 
         Unit foundUnit = null;
         Player foundPlayer = null;
@@ -191,122 +215,206 @@ public final class LeashManager {
             Call.serverPacketReliable("leash-detach", String.valueOf(target.id()));
         } else {
             String key = keyFor(target);
-            leashes.remove(key);
+            if (leashes.remove(key) != null) {
+                broadcastSync();
+            }
         }
     }
 
     public static void detachAll() {
         leashes.clear();
+        broadcastSync();
     }
 
     public static boolean isLeashed(Unit unit) {
         if (unit == null) return false;
-        String key = keyFor(unit);
-        return leashes.containsKey(key);
+        if (clientLeashes.containsKey(unit.id())) return true;
+        return leashes.containsKey(keyFor(unit));
     }
 
     public static void updateAllRopeSkins(String skin) {
         for (LeashData data : leashes.values()) {
-            if (data.rope != null) {
-                data.rope.setSkin(skin);
-            }
+            if (data.rope != null) data.rope.setSkin(skin);
+        }
+        for (LeashRope rope : clientRopes.values()) {
+            rope.setSkin(skin);
         }
     }
 
     private static void update() {
         if (Vars.state == null || !Vars.state.isGame()) return;
-        if (Vars.net != null && Vars.net.client()) return;
 
-        leashes.values().removeIf(data -> {
-            Unit target = resolveUnit(data.targetPlayerId, data.targetUnitId);
-            Unit owner = resolveUnit(data.ownerPlayerId, data.ownerUnitId);
+        if (!Vars.net.client()) {
+            // Сервер / хост / одиночная игра: авторитетная симуляция
+            syncTimer++;
 
-            if (target == null || owner == null || target.dead() || owner.dead() || !target.isAdded() || !owner.isAdded()) {
-                return true;
+            leashes.values().removeIf(data -> {
+                Unit target = resolveUnit(data.targetPlayerId, data.targetUnitId);
+                Unit owner = resolveUnit(data.ownerPlayerId, data.ownerUnitId);
+
+                if (target == null || owner == null || target.dead() || owner.dead() || !target.isAdded() || !owner.isAdded()) {
+                    return true;
+                }
+
+                if (data.rope == null) {
+                    data.rope = new LeashRope();
+                    data.rope.setSkin(LeashConfig.getRopeSkin());
+                    data.rope.init(owner, target);
+                }
+
+                data.rope.update(owner, target);
+
+                float ropeLength = data.rope.getTotalLength();
+                if (ropeLength > MAX_LENGTH) {
+                    float excess = ropeLength - MAX_LENGTH;
+                    Vec2 dir = new Vec2(owner.x - target.x, owner.y - target.y);
+
+                    if (dir.len() > 0.001f) {
+                        dir.nor();
+                        float pull = Math.min(excess * 0.2f, 8f);
+                        Player tp = playerByUnit(target);
+
+                        if (tp != null) {
+                            // Игрок-цель: принудительно двигаем и синхронизируем позицию
+                            target.move(dir.x * pull, dir.y * pull);
+                            target.vel.setZero();
+
+                            if (tp.con != null && Vars.net.server() && syncTimer % 3 == 0) {
+                                Call.setPosition(tp.con, target.x, target.y);
+                            }
+                        } else {
+                            // Юнит под ИИ: тянем скоростью
+                            target.vel.add(dir.x * pull, dir.y * pull);
+                        }
+                    }
+                }
+
+                return false;
+            });
+
+            if (syncTimer % SYNC_INTERVAL == 0) {
+                broadcastSync();
             }
+        } else {
+            // Клиент: симуляция визуальных верёвок
+            Iterator<Map.Entry<Integer, Integer>> it = clientLeashes.entrySet().iterator();
+            while (it.hasNext()) {
+                Map.Entry<Integer, Integer> e = it.next();
+                Unit target = Groups.unit.find(u -> u.id() == e.getKey());
+                Unit owner = Groups.unit.find(u -> u.id() == e.getValue());
 
-            if (data.rope == null) {
-                data.rope = new LeashRope();
-                data.rope.setSkin(LeashConfig.getRopeSkin());
-                data.rope.init(owner, target);
+                if (target == null || owner == null || target.dead() || owner.dead()) {
+                    it.remove();
+                    clientRopes.remove(e.getKey());
+                    continue;
+                }
+
+                LeashRope rope = clientRopes.get(e.getKey());
+                if (rope == null) {
+                    rope = new LeashRope();
+                    rope.setSkin(LeashConfig.getRopeSkin());
+                    rope.init(owner, target);
+                    clientRopes.put(e.getKey(), rope);
+                }
+                rope.update(owner, target);
             }
+        }
 
-            data.rope.update(owner, target);
-
-            float ropeLength = data.rope.getTotalLength();
-            if (ropeLength > MAX_LENGTH) {
-                float pullStrength = (ropeLength - MAX_LENGTH) * 0.1f;
-                Vec2 dir = new Vec2(owner.x - target.x, owner.y - target.y).nor();
-                target.vel.add(dir.scl(pullStrength));
+        // Камера следует за юнитом, если локального игрока тащат на поводке
+        if (!Vars.headless && Vars.player != null) {
+            Unit u = Vars.player.unit();
+            if (u != null && isLeashed(u)) {
+                Core.camera.position.set(u.x, u.y);
             }
+        }
+    }
 
-            return false;
-        });
+    private static void broadcastSync() {
+        if (Vars.net == null || !Vars.net.server()) return;
+
+        LeashSyncPacket p = new LeashSyncPacket();
+        int n = leashes.size();
+        p.targetIds = new int[n];
+        p.ownerIds = new int[n];
+
+        int i = 0;
+        for (LeashData d : leashes.values()) {
+            Unit t = resolveUnit(d.targetPlayerId, d.targetUnitId);
+            Unit o = resolveUnit(d.ownerPlayerId, d.ownerUnitId);
+            if (t == null || o == null) continue;
+            p.targetIds[i] = t.id();
+            p.ownerIds[i] = o.id();
+            i++;
+        }
+
+        if (i != n) {
+            p.targetIds = Arrays.copyOf(p.targetIds, i);
+            p.ownerIds = Arrays.copyOf(p.ownerIds, i);
+        }
+
+        Vars.net.send(p, true);
     }
 
     private static void draw() {
         if (Vars.headless || Vars.state == null || !Vars.state.isGame()) return;
 
-        for (LeashData data : leashes.values()) {
-            if (data.rope == null) continue;
-
-            Vec2[] points = data.rope.getPoints();
-            String skin = data.rope.getSkin();
-            float stroke = data.rope.getStrokeWidth();
-            float nodeSize = data.rope.getNodeSize();
-
-            switch (skin) {
-                case "chain":
-                    Draw.color(Color.lightGray);
-                    Lines.stroke(stroke);
-                    for (int i = 0; i < points.length - 1; i++) {
-                        Lines.line(points[i].x, points[i].y, points[i + 1].x, points[i + 1].y);
-                    }
-                    Draw.color(Color.gray);
-                    for (Vec2 p : points) {
-                        Fill.circle(p.x, p.y, nodeSize);
-                    }
-                    break;
-
-                case "energy":
-                    Draw.color(Color.cyan);
-                    Lines.stroke(stroke);
-                    for (int i = 0; i < points.length - 1; i++) {
-                        Lines.line(points[i].x, points[i].y, points[i + 1].x, points[i + 1].y);
-                    }
-                    Draw.color(Color.white);
-                    for (Vec2 p : points) {
-                        Fill.circle(p.x, p.y, nodeSize * 0.7f);
-                    }
-                    break;
-
-                case "leather":
-                    Draw.color(Color.brown);
-                    Lines.stroke(stroke);
-                    for (int i = 0; i < points.length - 1; i++) {
-                        Lines.line(points[i].x, points[i].y, points[i + 1].x, points[i + 1].y);
-                    }
-                    Draw.color(Color.darkGray);
-                    for (Vec2 p : points) {
-                        Fill.circle(p.x, p.y, nodeSize);
-                    }
-                    break;
-
-                default:
-                    Draw.color(Color.brown);
-                    Lines.stroke(stroke);
-                    for (int i = 0; i < points.length - 1; i++) {
-                        Lines.line(points[i].x, points[i].y, points[i + 1].x, points[i + 1].y);
-                    }
-                    Draw.color(Color.orange);
-                    for (Vec2 p : points) {
-                        Fill.circle(p.x, p.y, nodeSize);
-                    }
-                    break;
+        if (!Vars.net.client()) {
+            for (LeashData d : leashes.values()) {
+                if (d.rope != null) drawRope(d.rope);
+            }
+        } else {
+            for (LeashRope r : clientRopes.values()) {
+                drawRope(r);
             }
         }
 
         Draw.reset();
+    }
+
+    private static void drawRope(LeashRope rope) {
+        Vec2[] points = rope.getPoints();
+        String skin = rope.getSkin();
+        float stroke = rope.getStrokeWidth();
+        float nodeSize = rope.getNodeSize();
+
+        Color lineColor;
+        Color nodeColor;
+
+        switch (skin) {
+            case "chain":
+                lineColor = Color.lightGray;
+                nodeColor = Color.gray;
+                break;
+            case "energy":
+                lineColor = Color.cyan;
+                nodeColor = Color.white;
+                break;
+            case "leather":
+                lineColor = Color.brown;
+                nodeColor = Color.darkGray;
+                break;
+            default:
+                lineColor = Color.valueOf("8b5a2b");
+                nodeColor = Color.orange;
+                break;
+        }
+
+        Draw.color(lineColor);
+        Lines.stroke(stroke);
+        for (int i = 0; i < points.length - 1; i++) {
+            Lines.line(points[i].x, points[i].y, points[i + 1].x, points[i + 1].y);
+        }
+
+        Draw.color(nodeColor);
+        for (int i = 1; i < points.length - 1; i++) {
+            Fill.circle(points[i].x, points[i].y, nodeSize);
+        }
+
+        // Карабины на концах
+        Draw.color(Color.lightGray);
+        Lines.stroke(2f);
+        Lines.circle(points[0].x, points[0].y, 6f);
+        Lines.circle(points[points.length - 1].x, points[points.length - 1].y, 6f);
     }
 
     public static void attach(Unit target, Unit owner) {
@@ -331,6 +439,7 @@ public final class LeashManager {
         data.rope.init(owner, target);
 
         leashes.put(data.key, data);
+        broadcastSync();
     }
 
     public static Unit findNearestUnit(Unit owner, float radius) {
