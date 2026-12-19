@@ -19,7 +19,6 @@ import mindustry.gen.Call;
 import mindustry.gen.Groups;
 import mindustry.gen.Player;
 import mindustry.gen.Unit;
-import mindustry.ui.Styles;
 
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -41,57 +40,7 @@ public final class LeashManager {
         Events.run(Trigger.draw, LeashManager::draw);
         Events.on(TapEvent.class, LeashManager::onTap);
         Events.on(WorldLoadEvent.class, e -> registerPacketHandlers());
-        Events.on(ClientLoadEvent.class, e -> addLeashButton());
-    }
-
-    public static void addLeashButton() {
-        Core.app.post(() -> {
-            try {
-                var hudGroup = Vars.ui.hudGroup;
-                if (hudGroup == null) return;
-
-                var table = new arc.scene.ui.layout.Table();
-                table.background(Styles.black6);
-                table.defaults().pad(4);
-
-                var leashBtn = new arc.scene.ui.TextButton("Поводок", Styles.cleart);
-                leashBtn.clicked(() -> {
-                    if (Vars.player != null) {
-                        Unit owner = Vars.player.unit();
-                        if (owner == null) {
-                            Vars.player.sendMessage("[scarlet]Вы должны управлять юнитом.");
-                            return;
-                        }
-
-                        Unit nearest = findNearestUnit(owner, 240f);
-                        if (nearest == null) {
-                            Vars.player.sendMessage("[scarlet]Нет целей поблизости.");
-                            return;
-                        }
-
-                        if (isLeashed(nearest)) {
-                            requestDetach(nearest);
-                            Vars.player.sendMessage("[green]Поводок отцеплен.");
-                        } else {
-                            requestAttach(nearest);
-                            Vars.player.sendMessage("[green]Поводок прицеплен к " + describe(nearest));
-                        }
-                    }
-                });
-
-                table.add(leashBtn).width(120).height(40);
-                table.pack();
-                table.setPosition(Core.graphics.getWidth() - 140, Core.graphics.getHeight() - 60);
-                table.update(() -> {
-                    table.setPosition(Core.graphics.getWidth() - 140, Core.graphics.getHeight() - 60);
-                });
-
-                Core.scene.add(table);
-                Log.info("[Leash] Кнопка поводка добавлена в интерфейс.");
-            } catch (Exception e) {
-                Log.err("[Leash] Ошибка добавления кнопки: " + e.getMessage());
-            }
-        });
+        Events.on(ClientLoadEvent.class, e -> Core.app.post(LeashUI::addLeashButton));
     }
 
     public static void registerClientCommands(CommandHandler handler) {
@@ -133,7 +82,7 @@ public final class LeashManager {
             if (player == null) return;
 
             if (args[0].equalsIgnoreCase("all")) {
-                leashes.clear();
+                detachAll();
                 player.sendMessage("[green]Все поводки отцеплены.");
                 return;
             }
@@ -246,10 +195,22 @@ public final class LeashManager {
         }
     }
 
+    public static void detachAll() {
+        leashes.clear();
+    }
+
     public static boolean isLeashed(Unit unit) {
         if (unit == null) return false;
         String key = keyFor(unit);
         return leashes.containsKey(key);
+    }
+
+    public static void updateAllRopeSkins(String skin) {
+        for (LeashData data : leashes.values()) {
+            if (data.rope != null) {
+                data.rope.setSkin(skin);
+            }
+        }
     }
 
     private static void update() {
@@ -266,6 +227,7 @@ public final class LeashManager {
 
             if (data.rope == null) {
                 data.rope = new LeashRope();
+                data.rope.setSkin(LeashConfig.getRopeSkin());
                 data.rope.init(owner, target);
             }
 
@@ -285,19 +247,62 @@ public final class LeashManager {
     private static void draw() {
         if (Vars.headless || Vars.state == null || !Vars.state.isGame()) return;
 
-        Draw.color(Color.brown);
-        Lines.stroke(2f);
-
         for (LeashData data : leashes.values()) {
             if (data.rope == null) continue;
 
             Vec2[] points = data.rope.getPoints();
-            for (int i = 0; i < points.length - 1; i++) {
-                Lines.line(points[i].x, points[i].y, points[i + 1].x, points[i + 1].y);
-            }
+            String skin = data.rope.getSkin();
+            float stroke = data.rope.getStrokeWidth();
+            float nodeSize = data.rope.getNodeSize();
 
-            for (Vec2 p : points) {
-                Fill.circle(p.x, p.y, 2f);
+            switch (skin) {
+                case "chain":
+                    Draw.color(Color.lightGray);
+                    Lines.stroke(stroke);
+                    for (int i = 0; i < points.length - 1; i++) {
+                        Lines.line(points[i].x, points[i].y, points[i + 1].x, points[i + 1].y);
+                    }
+                    Draw.color(Color.gray);
+                    for (Vec2 p : points) {
+                        Fill.circle(p.x, p.y, nodeSize);
+                    }
+                    break;
+
+                case "energy":
+                    Draw.color(Color.cyan);
+                    Lines.stroke(stroke);
+                    for (int i = 0; i < points.length - 1; i++) {
+                        Lines.line(points[i].x, points[i].y, points[i + 1].x, points[i + 1].y);
+                    }
+                    Draw.color(Color.white);
+                    for (Vec2 p : points) {
+                        Fill.circle(p.x, p.y, nodeSize * 0.7f);
+                    }
+                    break;
+
+                case "leather":
+                    Draw.color(Color.brown);
+                    Lines.stroke(stroke);
+                    for (int i = 0; i < points.length - 1; i++) {
+                        Lines.line(points[i].x, points[i].y, points[i + 1].x, points[i + 1].y);
+                    }
+                    Draw.color(Color.darkGray);
+                    for (Vec2 p : points) {
+                        Fill.circle(p.x, p.y, nodeSize);
+                    }
+                    break;
+
+                default:
+                    Draw.color(Color.brown);
+                    Lines.stroke(stroke);
+                    for (int i = 0; i < points.length - 1; i++) {
+                        Lines.line(points[i].x, points[i].y, points[i + 1].x, points[i + 1].y);
+                    }
+                    Draw.color(Color.orange);
+                    for (Vec2 p : points) {
+                        Fill.circle(p.x, p.y, nodeSize);
+                    }
+                    break;
             }
         }
 
@@ -322,12 +327,13 @@ public final class LeashManager {
         data.ownerUnitId = owner.id();
 
         data.rope = new LeashRope();
+        data.rope.setSkin(LeashConfig.getRopeSkin());
         data.rope.init(owner, target);
 
         leashes.put(data.key, data);
     }
 
-    private static Unit findNearestUnit(Unit owner, float radius) {
+    public static Unit findNearestUnit(Unit owner, float radius) {
         final Unit[] best = new Unit[1];
         final float[] bestDist = {Float.MAX_VALUE};
 
@@ -397,7 +403,7 @@ public final class LeashManager {
         return "u:" + unit.id();
     }
 
-    private static String describe(Unit unit) {
+    public static String describe(Unit unit) {
         Player p = playerByUnit(unit);
         if (p != null) return "игроку " + p.name();
         return "юниту #" + unit.id();

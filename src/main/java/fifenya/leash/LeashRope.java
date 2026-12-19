@@ -5,15 +5,18 @@ import arc.math.geom.Vec2;
 import mindustry.gen.Unit;
 
 public class LeashRope {
-    public static final int SEGMENTS = 8;
-    public static final float SEGMENT_LENGTH = 10f;
-    public static final float GRAVITY = 0.3f;
-    public static final float DAMPING = 0.95f;
-    public static final int ITERATIONS = 3;
+    public static final int SEGMENTS = 12;
+    public static final float SEGMENT_LENGTH = 8f;
+    public static final float GRAVITY = 0.4f;
+    public static final float DAMPING = 0.92f;
+    public static final int ITERATIONS = 4;
+
+    public static final String[] SKINS = {"default", "chain", "rope", "energy", "leather"};
 
     private Vec2[] points;
     private Vec2[] oldPoints;
     private boolean[] pinned;
+    private String skin = "default";
 
     public LeashRope() {
         points = new Vec2[SEGMENTS];
@@ -25,6 +28,14 @@ public class LeashRope {
             oldPoints[i] = new Vec2();
             pinned[i] = false;
         }
+    }
+
+    public void setSkin(String skin) {
+        this.skin = skin;
+    }
+
+    public String getSkin() {
+        return skin;
     }
 
     public void init(Unit owner, Unit target) {
@@ -93,5 +104,23 @@ public class LeashRope {
             len += points[i].dst(points[i + 1]);
         }
         return len;
+    }
+
+    public float getStrokeWidth() {
+        switch (skin) {
+            case "chain": return 3f;
+            case "energy": return 2f;
+            case "leather": return 4f;
+            default: return 2.5f;
+        }
+    }
+
+    public float getNodeSize() {
+        switch (skin) {
+            case "chain": return 4f;
+            case "energy": return 3f;
+            case "leather": return 5f;
+            default: return 3.5f;
+        }
     }
 }
