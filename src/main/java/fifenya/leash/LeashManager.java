@@ -41,6 +41,7 @@ public final class LeashManager {
 
     private static final ConcurrentHashMap<String, LeashData> leashes = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, Integer> playerSkins = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Integer, Boolean> playerLockShorten = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, ClientLeash> clientLeashes = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Integer, LeashRope> clientRopes = new ConcurrentHashMap<>();
 
@@ -67,6 +68,7 @@ public final class LeashManager {
             registerPacketHandlers();
             if (!Vars.headless && Vars.player != null && Vars.net.client()) {
                 Call.serverPacketReliable("leash-skin", String.valueOf(skinIndex(LeashConfig.getRopeSkin())));
+                Call.serverPacketReliable("leash-locklen", LeashConfig.getLockShorten() ? "1" : "0");
             }
         });
         Events.on(ClientLoadEvent.class, e -> Core.app.post(LeashUI::addLeashButton));
@@ -88,23 +90,27 @@ public final class LeashManager {
         }
     }
 
-    public static void handleSync(int[] targets, int[] owners, int[] skins, boolean[] locked) {
+    public static float effectiveLength(boolean locked, boolean shorten) {
+        return locked && shorten ? LOCK_LENGTH : MAX_LENGTH;
+    }
+
+    public static void handleSync(int[] targets, int[] owners, int[] skins, boolean[] locked, boolean[] shorten) {
         clientLeashes.clear();
         for (int i = 0; i < targets.length; i++) {
             ClientLeash c = new ClientLeash();
             c.ownerId = owners[i];
             c.skin = skins[i];
             c.locked = locked[i];
+            c.shorten = shorten[i];
             clientLeashes.put(targets[i], c);
         }
         clientRopes.keySet().removeIf(id -> !clientLeashes.containsKey(id));
 
-        // Мгновенно перекрашиваем существующие верёвки, без задержки в тик
         for (Map.Entry<Integer, LeashRope> e : clientRopes.entrySet()) {
             ClientLeash c = clientLeashes.get(e.getKey());
             if (c != null) {
                 e.getValue().setSkin(LeashRope.SKINS[Math.max(0, Math.min(c.skin, LeashRope.SKINS.length - 1))]);
-                e.getValue().setLength(c.locked ? LOCK_LENGTH : MAX_LENGTH);
+                e.getValue().setLength(effectiveLength(c.locked, c.shorten));
             }
         }
     }
@@ -203,12 +209,20 @@ public final class LeashManager {
             broadcastSync();
         });
 
+        Vars.netServer.addPacketHandler("leash-detach-mine", (player, data) -> {
+            serverDetachMine(player.id());
+        });
+
         Vars.netServer.addPacketHandler("leash-skin", (player, data) -> {
             try {
                 applySkin(player.id(), Integer.parseInt(data));
             } catch (Exception e) {
                 Log.err("[Leash] leash-skin: " + e.getMessage());
             }
+        });
+
+        Vars.netServer.addPacketHandler("leash-locklen", (player, data) -> {
+            applyLockShorten(player.id(), "1".equals(data));
         });
 
         Vars.netServer.addPacketHandler("leash-lock", (player, data) -> {
@@ -224,6 +238,11 @@ public final class LeashManager {
         });
     }
 
+    private static void serverDetachMine(int playerId) {
+        leashes.values().removeIf(d -> d.ownerPlayerId == playerId);
+        broadcastSync();
+    }
+
     private static void applySkin(int playerId, int idx) {
         if (idx < 0 || idx >= LeashRope.SKINS.length) return;
         playerSkins.put(playerId, idx);
@@ -236,12 +255,24 @@ public final class LeashManager {
         broadcastSync();
     }
 
+    private static void applyLockShorten(int playerId, boolean value) {
+        playerLockShorten.put(playerId, value);
+        for (LeashData d : leashes.values()) {
+            if (d.ownerPlayerId == playerId && d.rope != null) {
+                d.rope.setLength(effectiveLength(d.locked, value));
+            }
+        }
+        broadcastSync();
+    }
+
     private static void applyLock(Unit target, boolean lock, Player requester) {
         LeashData d = leashes.get(keyFor(target));
         if (d == null) return;
         if (requester != null && d.ownerPlayerId != requester.id()) return;
         d.locked = lock;
-        if (d.rope != null) d.rope.setLength(lock ? LOCK_LENGTH : MAX_LENGTH);
+        if (d.rope != null) {
+            d.rope.setLength(effectiveLength(lock, playerLockShorten.getOrDefault(d.ownerPlayerId, true)));
+        }
         broadcastSync();
     }
 
@@ -312,6 +343,20 @@ public final class LeashManager {
         }
     }
 
+    public static void detachMine() {
+        if (Vars.net != null && Vars.net.client()) {
+            Call.serverPacketReliable("leash-detach-mine", "");
+            Unit my = Vars.player != null ? Vars.player.unit() : null;
+            if (my != null) {
+                int myId = my.id();
+                clientLeashes.values().removeIf(c -> c.ownerId == myId);
+                clientRopes.keySet().removeIf(id -> !clientLeashes.containsKey(id));
+            }
+        } else {
+            if (Vars.player != null) serverDetachMine(Vars.player.id());
+        }
+    }
+
     public static void setMySkin(int idx) {
         if (idx < 0 || idx >= LeashRope.SKINS.length) return;
         LeashConfig.saveRopeSkin(LeashRope.SKINS[idx]);
@@ -319,6 +364,15 @@ public final class LeashManager {
             Call.serverPacketReliable("leash-skin", String.valueOf(idx));
         } else {
             applySkin(Vars.player != null ? Vars.player.id() : -1, idx);
+        }
+    }
+
+    public static void setLockShorten(boolean value) {
+        LeashConfig.saveLockShorten(value);
+        if (Vars.net != null && Vars.net.client()) {
+            Call.serverPacketReliable("leash-locklen", value ? "1" : "0");
+        } else {
+            applyLockShorten(Vars.player != null ? Vars.player.id() : -1, value);
         }
     }
 
@@ -389,17 +443,18 @@ public final class LeashManager {
                     return true;
                 }
 
+                boolean shorten = playerLockShorten.getOrDefault(data.ownerPlayerId, true);
+                float maxLen = effectiveLength(data.locked, shorten);
+
                 if (data.rope == null) {
                     data.rope = new LeashRope();
                     data.rope.setSkin(LeashRope.SKINS[data.skin]);
-                    data.rope.init(owner, target, data.locked ? LOCK_LENGTH : MAX_LENGTH);
+                    data.rope.init(owner, target, maxLen);
                 }
                 data.rope.setSkin(LeashRope.SKINS[data.skin]);
-                data.rope.setLength(data.locked ? LOCK_LENGTH : MAX_LENGTH);
+                data.rope.setLength(maxLen);
                 data.rope.update(owner, target);
 
-                float maxLen = data.locked ? LOCK_LENGTH : MAX_LENGTH;
-                // Натяжение = прямое расстояние между концами, НЕ длина polyline
                 float dist = Mathf.dst(owner.x, owner.y, target.x, target.y);
                 Player tp = playerByUnit(target);
                 float scale = pullScale(LeashRope.SKINS[data.skin]);
@@ -450,11 +505,11 @@ public final class LeashManager {
                 LeashRope rope = clientRopes.get(e.getKey());
                 if (rope == null) {
                     rope = new LeashRope();
-                    rope.init(owner, target, c.locked ? LOCK_LENGTH : MAX_LENGTH);
+                    rope.init(owner, target, effectiveLength(c.locked, c.shorten));
                     clientRopes.put(e.getKey(), rope);
                 }
                 rope.setSkin(LeashRope.SKINS[Math.max(0, Math.min(c.skin, LeashRope.SKINS.length - 1))]);
-                rope.setLength(c.locked ? LOCK_LENGTH : MAX_LENGTH);
+                rope.setLength(effectiveLength(c.locked, c.shorten));
                 rope.update(owner, target);
             }
         }
@@ -475,12 +530,12 @@ public final class LeashManager {
         if (owner == null || owner.dead()) return;
 
         boolean locked = isLocked(u);
-        float maxLen = locked ? LOCK_LENGTH : MAX_LENGTH;
+        boolean shorten = localShortenForTarget(u);
+        float maxLen = effectiveLength(locked, shorten);
         float scale = pullScale(myRope.getSkin());
         float factor = (locked ? LOCK_PULL_FACTOR : SELF_PULL_FACTOR) * scale;
         float cap = (locked ? LOCK_PULL_CAP : SELF_PULL_CAP) * scale;
 
-        // Натяжение = прямое расстояние, а не длина верёвки
         float dist = Mathf.dst(owner.x, owner.y, u.x, u.y);
         if (dist > maxLen) {
             Vec2 dir = new Vec2(owner.x - u.x, owner.y - u.y);
@@ -492,6 +547,15 @@ public final class LeashManager {
         }
 
         Core.camera.position.set(u.x, u.y);
+    }
+
+    private static boolean localShortenForTarget(Unit u) {
+        if (Vars.net.client()) {
+            ClientLeash c = clientLeashes.get(u.id());
+            return c == null || c.shorten;
+        }
+        LeashData d = leashes.get(keyFor(u));
+        return d == null || playerLockShorten.getOrDefault(d.ownerPlayerId, true);
     }
 
     private static LeashRope localRopeForTarget(Unit u) {
@@ -519,6 +583,7 @@ public final class LeashManager {
         p.ownerIds = new int[n];
         p.skins = new int[n];
         p.locked = new boolean[n];
+        p.shorten = new boolean[n];
 
         int i = 0;
         for (LeashData d : leashes.values()) {
@@ -529,6 +594,7 @@ public final class LeashManager {
             p.ownerIds[i] = o.id();
             p.skins[i] = d.skin;
             p.locked[i] = d.locked;
+            p.shorten[i] = playerLockShorten.getOrDefault(d.ownerPlayerId, true);
             i++;
         }
 
@@ -537,6 +603,7 @@ public final class LeashManager {
             p.ownerIds = Arrays.copyOf(p.ownerIds, i);
             p.skins = Arrays.copyOf(p.skins, i);
             p.locked = Arrays.copyOf(p.locked, i);
+            p.shorten = Arrays.copyOf(p.shorten, i);
         }
 
         Vars.net.send(p, true);
@@ -559,7 +626,6 @@ public final class LeashManager {
     }
 
     private static void drawRope(LeashRope rope) {
-        // Чистое состояние перед каждой верёвкой: никаких остатков glow/альфы
         Draw.reset();
 
         Vec2[] pts = rope.getPoints();
@@ -572,7 +638,6 @@ public final class LeashManager {
                 for (int i = 0; i < pts.length - 1; i++) {
                     Lines.line(pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y);
                 }
-                // Сразу сбрасываем альфу после glow-прохода
                 Draw.color(Color.white);
                 Lines.stroke(1.5f);
                 for (int i = 0; i < pts.length - 1; i++) {
@@ -651,7 +716,6 @@ public final class LeashManager {
         Lines.circle(pts[0].x, pts[0].y, 6f);
         Lines.circle(pts[pts.length - 1].x, pts[pts.length - 1].y, 6f);
 
-        // Чистое состояние после верёвки
         Draw.reset();
     }
 
@@ -756,6 +820,7 @@ public final class LeashManager {
         int ownerId;
         int skin;
         boolean locked;
+        boolean shorten;
     }
 
     private static final class LeashData {

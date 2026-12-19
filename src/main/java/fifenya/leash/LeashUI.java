@@ -45,12 +45,12 @@ public class LeashUI {
         }
 
         if (isSelf) {
-            TextButton detachAllBtn = new TextButton("Отцепить всех", Styles.cleart);
-            detachAllBtn.clicked(() -> {
-                LeashManager.detachAll();
+            TextButton detachMineBtn = new TextButton("Отцепить все мои", Styles.cleart);
+            detachMineBtn.clicked(() -> {
+                LeashManager.detachMine();
                 hideMenu();
             });
-            menu.add(detachAllBtn).width(220).height(44).row();
+            menu.add(detachMineBtn).width(220).height(44).row();
         } else if (!leashed) {
             TextButton attachBtn = new TextButton("Прицепить поводок", Styles.cleart);
             attachBtn.clicked(() -> {
@@ -245,6 +245,17 @@ public class LeashUI {
         }
 
         dialog.add(skinsTable).row();
+
+        boolean shorten = LeashConfig.getLockShorten();
+        TextButton lockLenBtn = new TextButton(shorten
+                ? "Ограничение укорачивает поводок: ВКЛ"
+                : "Ограничение укорачивает поводок: ВЫКЛ", Styles.cleart);
+        lockLenBtn.clicked(() -> {
+            LeashManager.setLockShorten(!LeashConfig.getLockShorten());
+            hideSettings();
+            showSettings();
+        });
+        dialog.add(lockLenBtn).width(280).height(44).padTop(10).row();
 
         TextButton resetBtn = new TextButton("Сбросить позицию кнопки", Styles.cleart);
         resetBtn.clicked(() -> {
