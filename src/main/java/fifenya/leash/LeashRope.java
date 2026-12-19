@@ -6,9 +6,6 @@ import mindustry.gen.Unit;
 
 public class LeashRope {
     public static final int SEGMENTS = 12;
-    public static final float GRAVITY = 0.4f;
-    public static final float DAMPING = 0.92f;
-    public static final int ITERATIONS = 4;
     public static final String[] SKINS = {"default", "chain", "rope", "energy", "leather"};
 
     private final Vec2[] points = new Vec2[SEGMENTS];
@@ -16,6 +13,10 @@ public class LeashRope {
     private final boolean[] pinned = new boolean[SEGMENTS];
     private float segLen = 8f;
     private String skin = "default";
+
+    private float gravity = 0.4f;
+    private float damping = 0.92f;
+    private int iterations = 4;
 
     public LeashRope() {
         for (int i = 0; i < SEGMENTS; i++) {
@@ -26,6 +27,28 @@ public class LeashRope {
 
     public void setSkin(String skin) {
         this.skin = skin;
+        switch (skin) {
+            case "chain":
+                gravity = 0.6f;
+                damping = 0.90f;
+                iterations = 6;
+                break;
+            case "energy":
+                gravity = 0.05f;
+                damping = 0.96f;
+                iterations = 8;
+                break;
+            case "leather":
+                gravity = 0.5f;
+                damping = 0.88f;
+                iterations = 4;
+                break;
+            default:
+                gravity = 0.4f;
+                damping = 0.92f;
+                iterations = 4;
+                break;
+        }
     }
 
     public String getSkin() {
@@ -55,14 +78,14 @@ public class LeashRope {
         for (int i = 0; i < SEGMENTS; i++) {
             if (pinned[i]) continue;
 
-            Vec2 velocity = new Vec2(points[i]).sub(oldPoints[i]).scl(DAMPING);
-            velocity.y -= GRAVITY;
+            Vec2 velocity = new Vec2(points[i]).sub(oldPoints[i]).scl(damping);
+            velocity.y -= gravity;
 
             oldPoints[i].set(points[i]);
             points[i].add(velocity);
         }
 
-        for (int iter = 0; iter < ITERATIONS; iter++) {
+        for (int iter = 0; iter < iterations; iter++) {
             for (int i = 0; i < SEGMENTS - 1; i++) {
                 Vec2 p1 = points[i];
                 Vec2 p2 = points[i + 1];

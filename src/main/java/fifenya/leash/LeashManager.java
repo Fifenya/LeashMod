@@ -79,6 +79,15 @@ public final class LeashManager {
         return 0;
     }
 
+    private static float pullScale(String skin) {
+        switch (skin) {
+            case "energy": return 1.3f;
+            case "chain": return 1.1f;
+            case "leather": return 0.8f;
+            default: return 1f;
+        }
+    }
+
     public static void handleSync(int[] targets, int[] owners, int[] skins, boolean[] locked) {
         clientLeashes.clear();
         for (int i = 0; i < targets.length; i++) {
@@ -89,6 +98,15 @@ public final class LeashManager {
             clientLeashes.put(targets[i], c);
         }
         clientRopes.keySet().removeIf(id -> !clientLeashes.containsKey(id));
+
+        // Мгновенно перекрашиваем существующие верёвки, без задержки в тик
+        for (Map.Entry<Integer, LeashRope> e : clientRopes.entrySet()) {
+            ClientLeash c = clientLeashes.get(e.getKey());
+            if (c != null) {
+                e.getValue().setSkin(LeashRope.SKINS[Math.max(0, Math.min(c.skin, LeashRope.SKINS.length - 1))]);
+                e.getValue().setLength(c.locked ? LOCK_LENGTH : MAX_LENGTH);
+            }
+        }
     }
 
     public static void registerClientCommands(CommandHandler handler) {
@@ -376,25 +394,28 @@ public final class LeashManager {
                     data.rope.setSkin(LeashRope.SKINS[data.skin]);
                     data.rope.init(owner, target, data.locked ? LOCK_LENGTH : MAX_LENGTH);
                 }
+                data.rope.setSkin(LeashRope.SKINS[data.skin]);
                 data.rope.setLength(data.locked ? LOCK_LENGTH : MAX_LENGTH);
                 data.rope.update(owner, target);
 
                 float maxLen = data.locked ? LOCK_LENGTH : MAX_LENGTH;
-                float ropeLength = data.rope.getTotalLength();
+                // Натяжение = прямое расстояние между концами, НЕ длина polyline
+                float dist = Mathf.dst(owner.x, owner.y, target.x, target.y);
                 Player tp = playerByUnit(target);
+                float scale = pullScale(LeashRope.SKINS[data.skin]);
 
                 if (tp == null) {
-                    if (ropeLength > maxLen) {
+                    if (dist > maxLen) {
                         Vec2 dir = new Vec2(owner.x - target.x, owner.y - target.y);
                         if (dir.len() > 0.001f) {
                             dir.nor();
-                            float factor = data.locked ? LOCK_PULL_FACTOR : 0.2f;
-                            float cap = data.locked ? LOCK_PULL_CAP : 8f;
-                            float pull = Math.min((ropeLength - maxLen) * factor, cap);
+                            float factor = (data.locked ? LOCK_PULL_FACTOR : 0.2f) * scale;
+                            float cap = (data.locked ? LOCK_PULL_CAP : 8f) * scale;
+                            float pull = Math.min((dist - maxLen) * factor, cap);
                             target.vel.add(dir.x * pull, dir.y * pull);
                         }
                     }
-                } else if (ropeLength > maxLen * CLAMP_FACTOR
+                } else if (dist > maxLen * CLAMP_FACTOR
                         && tp.con != null
                         && Vars.net.server()
                         && syncTimer % CLAMP_INTERVAL == 0) {
@@ -455,15 +476,17 @@ public final class LeashManager {
 
         boolean locked = isLocked(u);
         float maxLen = locked ? LOCK_LENGTH : MAX_LENGTH;
-        float factor = locked ? LOCK_PULL_FACTOR : SELF_PULL_FACTOR;
-        float cap = locked ? LOCK_PULL_CAP : SELF_PULL_CAP;
+        float scale = pullScale(myRope.getSkin());
+        float factor = (locked ? LOCK_PULL_FACTOR : SELF_PULL_FACTOR) * scale;
+        float cap = (locked ? LOCK_PULL_CAP : SELF_PULL_CAP) * scale;
 
-        float len = myRope.getTotalLength();
-        if (len > maxLen) {
+        // Натяжение = прямое расстояние, а не длина верёвки
+        float dist = Mathf.dst(owner.x, owner.y, u.x, u.y);
+        if (dist > maxLen) {
             Vec2 dir = new Vec2(owner.x - u.x, owner.y - u.y);
             if (dir.len() > 0.001f) {
                 dir.nor();
-                float pull = Math.min((len - maxLen) * factor, cap);
+                float pull = Math.min((dist - maxLen) * factor, cap);
                 u.move(dir.x * pull, dir.y * pull);
             }
         }
@@ -536,18 +559,20 @@ public final class LeashManager {
     }
 
     private static void drawRope(LeashRope rope) {
+        // Чистое состояние перед каждой верёвкой: никаких остатков glow/альфы
+        Draw.reset();
+
         Vec2[] pts = rope.getPoints();
         String skin = rope.getSkin();
 
         switch (skin) {
             case "energy": {
-                // Свечение
                 Draw.color(Color.cyan, 0.3f);
                 Lines.stroke(6f);
                 for (int i = 0; i < pts.length - 1; i++) {
                     Lines.line(pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y);
                 }
-                // Молния-зигзаг
+                // Сразу сбрасываем альфу после glow-прохода
                 Draw.color(Color.white);
                 Lines.stroke(1.5f);
                 for (int i = 0; i < pts.length - 1; i++) {
@@ -564,7 +589,6 @@ public final class LeashManager {
                     Lines.line(a.x, a.y, mx, my);
                     Lines.line(mx, my, b.x, b.y);
                 }
-                // Пульсирующие узлы
                 for (int i = 1; i < pts.length - 1; i++) {
                     float r = 2f + Mathf.sin(Time.time * 0.2f + i) * 1f;
                     Draw.color(Color.cyan);
@@ -595,7 +619,6 @@ public final class LeashManager {
                 for (int i = 0; i < pts.length - 1; i++) {
                     Lines.line(pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y);
                 }
-                // Строчка
                 Draw.color(Color.valueOf("d8c8a8"));
                 for (int i = 1; i < pts.length - 1; i += 2) {
                     Fill.circle(pts[i].x, pts[i].y, 1.2f);
@@ -603,7 +626,6 @@ public final class LeashManager {
                 break;
             }
             default: {
-                // Витая верёвка: две пряди
                 for (int strand = 0; strand < 2; strand++) {
                     Draw.color(strand == 0 ? Color.valueOf("c8a06a") : Color.valueOf("8b5a2b"));
                     Lines.stroke(2f);
@@ -624,11 +646,13 @@ public final class LeashManager {
             }
         }
 
-        // Карабины на концах
         Draw.color(Color.lightGray);
         Lines.stroke(2f);
         Lines.circle(pts[0].x, pts[0].y, 6f);
         Lines.circle(pts[pts.length - 1].x, pts[pts.length - 1].y, 6f);
+
+        // Чистое состояние после верёвки
+        Draw.reset();
     }
 
     public static void attach(Unit target, Unit owner) {
