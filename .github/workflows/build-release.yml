@@ -16,6 +16,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Set up Android build-tools (d8)
+        run: |
+          BT=$(ls "${ANDROID_HOME}/build-tools" | sort -V | tail -1)
+          echo "Using build-tools: ${BT}"
+          echo "${ANDROID_HOME}/build-tools/${BT}" >> $GITHUB_PATH
+
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
@@ -32,16 +38,11 @@ jobs:
         with:
           gradle-version: 8.7
 
-      - name: Build mod
-        run: gradle build --no-daemon
-
-      - name: Prepare release file
-        run: |
-          mkdir -p release
-          cp build/libs/LeashMod.jar release/LeashMod.jar
+      - name: Build universal mod jar (desktop + android)
+        run: gradle deploy --no-daemon
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          files: release/LeashMod.jar
+          files: build/libs/LeashMod.jar
           generate_release_notes: true
