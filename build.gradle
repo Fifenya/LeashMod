@@ -18,17 +18,13 @@ def mindustryVersion = project.findProperty('mindustryVersion') ?: 'v160.8'
 
 dependencies {
     compileOnly "com.github.Anuken.Mindustry:core:${mindustryVersion}"
-    // Если сборка не видит arc.*, раскомментируй:
-    // compileOnly "com.github.Anuken.Arc:arc-core:${mindustryVersion}"
 }
 
-// Jar с .class-файлами и mod.json — для ПК
 jar {
     archiveFileName = 'LeashModDesktop.jar'
     from sourceSets.main.output
 }
 
-// Дексирование для Android: создаёт LeashModAndroid.jar с classes.dex
 tasks.register('jarAndroid') {
     dependsOn 'jar'
 
@@ -37,7 +33,7 @@ tasks.register('jarAndroid') {
         def sdk = sdkRoot ? new File(sdkRoot) : null
 
         if (sdk == null || !sdk.exists()) {
-            throw new GradleException("Android SDK not found. Задайте ANDROID_HOME или собирайте через GitHub Actions.")
+            throw new GradleException("Android SDK not found.")
         }
 
         def platformRoot = new File(sdk, 'platforms').listFiles()
@@ -67,7 +63,6 @@ tasks.register('jarAndroid') {
     }
 }
 
-// Итоговый jar для ВСЕХ платформ: .class + classes.dex + mod.json
 tasks.register('deploy', Jar) {
     dependsOn 'jarAndroid', 'jar'
     archiveFileName = 'LeashMod.jar'
