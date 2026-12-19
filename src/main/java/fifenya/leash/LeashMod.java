@@ -1,19 +1,19 @@
 package fifenya.leash;
 
-import arc.Events;
+import arc.util.CommandHandler;
 import arc.util.Log;
-import mindustry.game.EventType.ServerLoadEvent;
-import mindustry.mod.BaseMod;
+import mindustry.mod.Mod;
 
-public class LeashMod extends BaseMod {
+public class LeashMod extends Mod {
     @Override
     public void init() {
         LeashManager.init();
-
-        Events.on(ServerLoadEvent.class, e -> {
-            LeashManager.onServerLoad();
-        });
-
         Log.info("[Leash] Мод поводка инициализирован.");
+    }
+
+    @Override
+    public void registerClientCommands(CommandHandler handler) {
+        // Регистрируем команды, которые игроки будут вводить в чат
+        LeashManager.registerClientCommands(handler);
     }
 }

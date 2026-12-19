@@ -1,10 +1,11 @@
 package fifenya.leash;
 
 import arc.Events;
-import arc.Time;
 import arc.graphics.Color;
 import arc.graphics.g2d.Draw;
+import arc.graphics.g2d.Lines;
 import arc.math.Mathf;
+import arc.util.CommandHandler;
 import arc.util.Log;
 import mindustry.Vars;
 import mindustry.game.EventType.Trigger;
@@ -21,7 +22,6 @@ public final class LeashManager {
     private static final ConcurrentHashMap<String, LeashData> leashes = new ConcurrentHashMap<>();
 
     private static boolean initialized = false;
-    private static boolean commandsRegistered = false;
 
     private LeashManager() {
     }
@@ -35,123 +35,87 @@ public final class LeashManager {
         Events.run(Trigger.draw, LeashManager::draw);
     }
 
-    public static void onServerLoad() {
-        commandsRegistered = false;
-        registerCommands();
-    }
+    public static void registerClientCommands(CommandHandler handler) {
+        handler.<Player>register("leash", "<target|nearest> [radius]", "Прицепить поводок к игроку или юниту", (args, player) -> {
+            if (player == null) return;
 
-    public static void registerCommands() {
-        if (commandsRegistered) return;
-        if (Vars.netServer == null || Vars.netServer.commands == null) return;
+            Unit owner = ownerUnitOf(player);
+            if (owner == null) {
+                player.sendMessage("[scarlet]Вы должны управлять юнитом.");
+                return;
+            }
 
-        commandsRegistered = true;
+            Unit target;
+            String query = args[0];
 
-        try {
-            Vars.netServer.commands.register(
-                    "leash",
-                    "<target|nearest> [radius]",
-                    "Прицепить поводок к игроку или юниту",
-                    (Player player, String[] args) -> {
-                        if (player == null) return;
+            if (query.equalsIgnoreCase("nearest") || query.equalsIgnoreCase("near")) {
+                float radius = 240f;
 
-                        if (args == null || args.length == 0) {
-                            player.sendMessage("[scarlet]Использование: /leash <имя|ид|nearest> [радиус]");
-                            return;
-                        }
-
-                        Unit owner = ownerUnitOf(player);
-                        if (owner == null) {
-                            player.sendMessage("[scarlet]Вы должны управлять юнитом.");
-                            return;
-                        }
-
-                        Unit target;
-                        String query = args[0];
-
-                        if (query.equalsIgnoreCase("nearest") || query.equalsIgnoreCase("near")) {
-                            float radius = 240f;
-
-                            if (args.length > 1) {
-                                try {
-                                    radius = Float.parseFloat(args[1]);
-                                } catch (NumberFormatException ignored) {
-                                }
-                            }
-
-                            final float r = radius;
-                            final Unit[] best = new Unit[1];
-                            final float[] bestDist = {Float.MAX_VALUE};
-
-                            Groups.unit.each(u -> {
-                                if (u == owner || u.dead()) return;
-
-                                float d = Mathf.dst(u.x, u.y, owner.x, owner.y);
-
-                                if (d <= r && d < bestDist[0]) {
-                                    bestDist[0] = d;
-                                    best[0] = u;
-                                }
-                            });
-
-                            target = best[0];
-                        } else {
-                            target = findTarget(query);
-                        }
-
-                        if (target == null || target == owner || target.dead()) {
-                            player.sendMessage("[scarlet]Цель не найдена.");
-                            return;
-                        }
-
-                        attach(target, owner);
-                        player.sendMessage("[green]Поводок прицеплен к " + describe(target));
+                if (args.length > 1) {
+                    try {
+                        radius = Float.parseFloat(args[1]);
+                    } catch (NumberFormatException ignored) {
                     }
-            );
+                }
 
-            Vars.netServer.commands.register(
-                    "unleash",
-                    "<target|all>",
-                    "Отцепить поводок",
-                    (Player player, String[] args) -> {
-                        if (player == null) return;
+                final float r = radius;
+                final Unit[] best = new Unit[1];
+                final float[] bestDist = {Float.MAX_VALUE};
 
-                        if (args == null || args.length == 0) {
-                            player.sendMessage("[scarlet]Использование: /unleash <цель|all>");
-                            return;
-                        }
+                Groups.unit.each(u -> {
+                    if (u == owner || u.dead()) return;
 
-                        if (args[0].equalsIgnoreCase("all")) {
-                            leashes.clear();
-                            player.sendMessage("[green]Все поводки отцеплены.");
-                            return;
-                        }
+                    float d = Mathf.dst(u.x, u.y, owner.x, owner.y);
 
-                        Unit target = findTarget(args[0]);
-
-                        if (target == null) {
-                            player.sendMessage("[scarlet]Цель не найдена.");
-                            return;
-                        }
-
-                        String key = keyFor(target);
-
-                        if (leashes.remove(key) != null) {
-                            player.sendMessage("[green]Поводок отцеплен от " + describe(target));
-                        } else {
-                            player.sendMessage("[scarlet]Эта цель не была на поводке.");
-                        }
+                    if (d <= r && d < bestDist[0]) {
+                        bestDist[0] = d;
+                        best[0] = u;
                     }
-            );
+                });
 
-            Log.info("[Leash] Команды /leash и /unleash зарегистрированы.");
-        } catch (Throwable t) {
-            Log.err("[Leash] Не удалось зарегистрировать команды: " + t);
-        }
+                target = best[0];
+            } else {
+                target = findTarget(query);
+            }
+
+            if (target == null || target == owner || target.dead()) {
+                player.sendMessage("[scarlet]Цель не найдена.");
+                return;
+            }
+
+            attach(target, owner);
+            player.sendMessage("[green]Поводок прицеплен к " + describe(target));
+        });
+
+        handler.<Player>register("unleash", "<target|all>", "Отцепить поводок", (args, player) -> {
+            if (player == null) return;
+
+            if (args[0].equalsIgnoreCase("all")) {
+                leashes.clear();
+                player.sendMessage("[green]Все поводки отцеплены.");
+                return;
+            }
+
+            Unit target = findTarget(args[0]);
+
+            if (target == null) {
+                player.sendMessage("[scarlet]Цель не найдена.");
+                return;
+            }
+
+            String key = keyFor(target);
+
+            if (leashes.remove(key) != null) {
+                player.sendMessage("[green]Поводок отцеплен от " + describe(target));
+            } else {
+                player.sendMessage("[scarlet]Эта цель не была на поводке.");
+            }
+        });
+
+        Log.info("[Leash] Команды /leash и /unleash зарегистрированы.");
     }
 
     private static void update() {
-        registerCommands();
-
         if (Vars.state == null || !Vars.state.isGame()) return;
 
         // Клиент не авторитетен: логику поводка выполняет сервер или одиночная игра.
@@ -170,11 +134,6 @@ public final class LeashManager {
             target.y = owner.y + data.offsetY;
             target.vel.setZero();
 
-            // Периодически синхронизируем позицию для клиентов.
-            if (Vars.net != null && Vars.net.server() && Time.frame % 3 == 0) {
-                target.snapSync();
-            }
-
             return false;
         });
     }
@@ -189,7 +148,7 @@ public final class LeashManager {
             Unit owner = resolveUnit(data.ownerPlayerId, data.ownerUnitId);
 
             if (target != null && owner != null && !target.dead() && !owner.dead()) {
-                Draw.line(target.x, target.y, owner.x, owner.y);
+                Lines.line(target.x, target.y, owner.x, owner.y);
             }
         }
 
