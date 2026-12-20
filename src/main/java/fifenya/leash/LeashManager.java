@@ -468,7 +468,6 @@ public final class LeashManager {
                 float scale = pullScale(LeashRope.SKINS[data.skin]);
 
                 if (tp == null) {
-                    // ИИ: при ограничении гасим собственное движение, тянем верёвкой
                     if (data.locked) target.vel.setZero();
                     if (dist > maxLen) {
                         Vec2 dir = new Vec2(owner.x - target.x, owner.y - target.y);
@@ -484,7 +483,6 @@ public final class LeashManager {
                         && tp.con != null
                         && Vars.net.server()
                         && syncTimer % CLAMP_INTERVAL == 0) {
-                    // Игрок: ввод гасит его клиент; сервер только анти-чит кламп
                     Vec2 dir = new Vec2(owner.x - target.x, owner.y - target.y);
                     if (dir.len() > 0.001f) {
                         dir.nor();
@@ -546,7 +544,6 @@ public final class LeashManager {
         boolean locked = isLocked(u);
 
         if (locked) {
-            // Гасим собственный ввод: возвращаем к якорю (якорь движется только тягой)
             Vec2 anchor = lockAnchors.get(u.id());
             if (anchor == null) {
                 anchor = new Vec2(u.x, u.y);
@@ -666,33 +663,15 @@ public final class LeashManager {
 
         switch (skin) {
             case "energy": {
-                Draw.color(Color.cyan, 0.3f);
-                Lines.stroke(6f);
+                // Старый вид электро: ровный циановый луч + белые узлы
+                Draw.color(Color.cyan);
+                Lines.stroke(rope.getStrokeWidth());
                 for (int i = 0; i < pts.length - 1; i++) {
                     Lines.line(pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y);
                 }
                 Draw.color(Color.white);
-                Lines.stroke(1.5f);
-                for (int i = 0; i < pts.length - 1; i++) {
-                    Vec2 a = pts[i], b = pts[i + 1];
-                    float px = -(b.y - a.y), py = b.x - a.x;
-                    float pl = Mathf.len(px, py);
-                    if (pl > 0.001f) {
-                        px /= pl;
-                        py /= pl;
-                    }
-                    float off = Mathf.sin(i * 2.5f + Time.time * 0.3f) * 2.5f;
-                    float mx = (a.x + b.x) / 2f + px * off;
-                    float my = (a.y + b.y) / 2f + py * off;
-                    Lines.line(a.x, a.y, mx, my);
-                    Lines.line(mx, my, b.x, b.y);
-                }
                 for (int i = 1; i < pts.length - 1; i++) {
-                    float r = 2f + Mathf.sin(Time.time * 0.2f + i) * 1f;
-                    Draw.color(Color.cyan);
-                    Fill.circle(pts[i].x, pts[i].y, r + 1.5f);
-                    Draw.color(Color.white);
-                    Fill.circle(pts[i].x, pts[i].y, r * 0.6f);
+                    Fill.circle(pts[i].x, pts[i].y, rope.getNodeSize() * 0.7f);
                 }
                 break;
             }
